@@ -43,6 +43,9 @@ AI_ARENA_MAIN_ENV=""
 AI_ARENA_REVIEWERS="claude:opus,opencode"
 AI_ARENA_PLAN_BY="candidates"
 AI_ARENA_DEADLINE_FACTOR=2
+# Floor of the phase deadline, in seconds: a first finisher that took 2 minutes must not cut
+# the others at 4.
+AI_ARENA_DEADLINE_MIN=900
 AI_ARENA_CANDIDATE_REVIEWS=1
 # Harnesses that implement in a fresh session instead of resuming their planning session
 # (space or comma separated). OpenCode compacts a long planning context early and can fail
@@ -93,7 +96,9 @@ Usage: ai-arena [--project <dir>] <command> [args]      (default project: curren
                                            Block until a candidate changes state (or all finish);
                                            no timeout by default (AI_ARENA_WAIT_TIMEOUT=0). Once one
                                            candidate finishes a phase DONE, the others get
-                                           AI_ARENA_DEADLINE_FACTOR (2) times its time, then are stopped;
+                                           AI_ARENA_DEADLINE_FACTOR (2) times its time in the phase
+                                           (at least AI_ARENA_DEADLINE_MIN, 900 s) from their own phase
+                                           start, then are stopped;
                                            each finished implementation is reviewed meanwhile, in its
                                            own environment, by a fresh session of its own harness and
                                            by the other candidates' harnesses
@@ -114,7 +119,8 @@ Usage: ai-arena [--project <dir>] <command> [args]      (default project: curren
                                            (promote --env first) and gate the result
   reveal <slug>                            Label -> harness/model, log the win
   clean <slug> [--keep label] [--purge]    Delete candidate environments and tmp/ branches (the winner's
-                                           tmp/ branch too, once the promoted branch contains it)
+                                           tmp/ branch too, once the promoted branch contains it);
+                                           --keep keeps that candidate's environment and branch
   list                                     Arenas in this project
   review (--arena <slug> | --branch <b> | --env <dir> | --patch <file>) [--reviewers a,b] [--intent "..."] [--timeout S]
                                            Multi-model review of one diff: independent reviewers, then a lead synthesis.
@@ -356,14 +362,18 @@ remove_candidate_env() { # label keep_branch(0|1)
 # ---------------------------------------------------------------------------
 # Candidate run / wait
 # ---------------------------------------------------------------------------
-launch_candidate() { # label prompt_text resume(0|1)
-  local label="$1" prompt="$2" resume="$3" harness model session env_name env_dir container user cmd
+# A resumed session keeps its report as arena-report.prev.md (it is told to rewrite
+# arena-report.md from it); a fresh one starts without, unless keep_report is 1.
+launch_candidate() { # label prompt_text resume(0|1) [keep_report(0|1), default: resume]
+  local label="$1" prompt="$2" resume="$3" keep="${4:-$3}" harness model session env_name env_dir container user cmd
   harness="$(cand_get "$label" '.harness')"; model="$(cand_get "$label" '.model // empty')"; session="$(cand_get "$label" '.session // empty')"
   env_name="$(cand_get "$label" '.env_name')"; env_dir="$(cand_get "$label" '.env_dir')"
   [ -d "$env_dir" ] || die "candidate $label has no environment (ai-arena spawn $SLUG $label)"
   user="$(harness_user "$harness")"; container="$(container_for "$harness" "$env_name")"
   container_running "$container" || die "container $container is not running (cd $env_dir && ddev start)"
   [ "$resume" = "1" ] || session=""
+  if [ "$keep" != "1" ]; then rm -f "$env_dir/arena-report.prev.md"
+  elif [ -f "$env_dir/arena-report.md" ]; then mv -f "$env_dir/arena-report.md" "$env_dir/arena-report.prev.md"; fi
   rm -f "$env_dir/arena-report.md" "$env_dir/arena-run.json" "$env_dir/arena-run.log" "$env_dir/arena-run.exit"
   printf '%s\n' "$prompt" > "$env_dir/arena-prompt.txt"
   cmd="$(harness_cmd "$harness" "$model" "$session" "$CONTAINER_ROOT/arena-prompt.txt")"
@@ -406,8 +416,37 @@ auto_continue() { # label exit_code session -> 0 if relaunched
   [ -d "$(cand_get "$label" '.env_dir')" ] && container_running "$(container_for "$(cand_get "$label" '.harness')" "$(cand_get "$label" '.env_name')")" || return 1
   record_round "$label" "$(cand_get "$label" '.harness')" "$2" STOPPED
   mf_update --arg l "$label" --arg p "$phase" '(.candidates[] | select(.label==$l)).auto_continues[$p] |= ((. // 0) + 1)'
-  warn "candidate $label ended without a report: continuing its session ($((n + 1))/$AI_ARENA_AUTO_CONTINUE)"
-  launch_candidate "$label" "Nobody asked you to stop: the run ended without a report, probably after an automatic context compaction. Continue the task from where you were, finish it as your instructions say and write $CONTAINER_ROOT/arena-report.md (STATUS first line)." 1
+  warn "candidate $label ended without a final report: continuing its session ($((n + 1))/$AI_ARENA_AUTO_CONTINUE)"
+  local prev=""
+  [ ! -f "$(cand_get "$label" '.env_dir')/arena-report.md" ] || prev=" The report you were keeping is now $CONTAINER_ROOT/arena-report.prev.md: start from it."
+  launch_candidate "$label" "Nobody asked you to stop: the run ended without a final report, probably after an automatic context compaction. Continue the task from where you were, finish it as your instructions say and write $CONTAINER_ROOT/arena-report.md (STATUS first line).$prev" 1
+}
+
+# An OpenCode run that ends with "compaction.failed" cannot go on: resuming the same session
+# fails again at once (seen with 0 steps). Start ONE fresh session per candidate and phase on
+# the same task instead, pointed at the plan and at the partial work already in the tree.
+compaction_restart() { # label -> 0 if relaunched
+  local label="$1" phase n env_dir prompt note
+  env_dir="$(cand_get "$label" '.env_dir')"
+  grep -q '"type":"compaction.failed"' "$env_dir/arena-run.json" 2>/dev/null || return 1
+  phase="$(mf_get '.status')"; case "$phase" in drafting|running) ;; *) return 1 ;; esac
+  [ "$(cand_get "$label" '.cut // false')" != true ] || return 1
+  n="$(cand_get "$label" ".fresh_restarts.$phase // 0")"; [ "$n" -lt 1 ] || return 1
+  [ -d "$env_dir" ] && container_running "$(container_for "$(cand_get "$label" '.harness')" "$(cand_get "$label" '.env_name')")" || return 1
+  record_round "$label" "$(cand_get "$label" '.harness')" "$(cat "$env_dir/arena-run.exit" 2>/dev/null || echo '?')" STOPPED
+  mf_update --arg l "$label" --arg p "$phase" '(.candidates[] | select(.label==$l)).fresh_restarts[$p] |= ((. // 0) + 1)'
+  warn "candidate $label: its session failed to compact its context (compaction.failed); starting a fresh session on the same task (once per phase)"
+  note="RESTART: an earlier session of yours worked on this task and ended because its context could not be compacted (compaction.failed), so this is a fresh session. Do not start over: the working tree under $CONTAINER_ROOT/$REPO_REL already holds the partial work of that session, so read the files it changed before writing more."
+  [ ! -s "$env_dir/arena-plan.md" ] || note+=" Your plan is $CONTAINER_ROOT/arena-plan.md: keep it current."
+  [ ! -f "$env_dir/arena-report.md" ] || note+=" The report that session was keeping is now $CONTAINER_ROOT/arena-report.prev.md: start from it."
+  if [ "$phase" = drafting ]; then
+    prompt="$(sed -e "s|{{REPO}}|$CONTAINER_ROOT/$REPO_REL|g" -e "s|{{SLUG}}|$SLUG|g" "$PROMPTS_DIR/planner.md")"$'\n\n'"$note"
+  else
+    [ ! -s "$env_dir/arena-approach.md" ] || note+=" Your ASSIGNED APPROACH is in $CONTAINER_ROOT/arena-approach.md and stays binding."
+    prompt="$(sed -e "s|{{REPO}}|$CONTAINER_ROOT/$REPO_REL|g" -e "s|{{SLUG}}|$SLUG|g" "$PROMPTS_DIR/candidate.md")"
+    prompt="${prompt//\{\{APPROACH_NOTE\}\}/$note}"
+  fi
+  launch_candidate "$label" "$prompt" 0 1
 }
 
 # `status` and a background `wait` can both find the exit file of the same candidate. One
@@ -429,7 +468,10 @@ settle_candidate_locked() { # label -> prints new state
   session="$(session_from_output "$harness" "$env_dir/arena-run.json")"; [ -n "$session" ] && cand_set "$label" session "$session"
   report="$env_dir/arena-report.md"
   if [ -f "$report" ]; then status="$( { grep -E '^STATUS:' "$report" || true; } | head -n1 | sed -E 's/^STATUS:[[:space:]]*//' | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')"; fi
-  if [ ! -f "$report" ] && auto_continue "$label" "$exit_code" "$session"; then echo running; return 0; fi
+  # A report still marked IN_PROGRESS (kept current while working) is no final report.
+  if [ ! -f "$report" ] || [ "$status" = IN_PROGRESS ]; then
+    if compaction_restart "$label" || auto_continue "$label" "$exit_code" "$session"; then echo running; return 0; fi
+  fi
   case "$status" in DONE|BLOCKED|FAILED|PARTIAL) ;; *) status="FAILED" ;; esac
   cand_set "$label" state "$status"; cand_set "$label" exit_code "$exit_code"
   record_round "$label" "$harness" "$exit_code" "$status"
@@ -441,18 +483,22 @@ settle_candidate_locked() { # label -> prints new state
 }
 
 # Phase deadline. The first candidate that finishes a phase (drafting or running) DONE sets
-# it: every other one gets AI_ARENA_DEADLINE_FACTOR times that duration, counted from its own
-# start, and `wait` stops it after that. Its work so far is still collected and judged.
+# it: every other one gets AI_ARENA_DEADLINE_FACTOR times that duration (the sum of its rounds
+# since its phase started, resumes included), never less than AI_ARENA_DEADLINE_MIN, counted
+# from its own phase start (.phase_started, which resumes and continues do not reset), and
+# `wait` stops it after that. Its work so far is still collected and judged.
 deadline_note() { # label state
   [ "$2" = DONE ] || return 0
   case "${AI_ARENA_DEADLINE_FACTOR:-0}" in 0|0.0|"") return 0 ;; esac
   local phase dur; phase="$(mf_get '.status')"
   case "$phase" in drafting|running) ;; *) return 0 ;; esac
   [ "$(mf_get '.deadline.phase // empty')" != "$phase" ] || return 0
-  dur="$(cand_get "$1" '.rounds[-1].duration_s // empty')"; [ -n "$dur" ] || return 0
-  mf_update --arg l "$1" --arg p "$phase" --argjson d "$dur" --argjson f "$AI_ARENA_DEADLINE_FACTOR" \
-    '.deadline = {phase:$p, label:$l, first_s:$d, factor:$f, limit_s:(($d * $f) | floor)}'
-  log "candidate $1 finished $phase first (${dur}s): the others get $(mf_get '.deadline.limit_s')s each from their start"
+  dur="$(cand_get "$1" '(.phase_started // null) as $ps | (.rounds // []) as $r
+    | if $ps then ([$r[] | select((.started // "") >= $ps) | .duration_s // 0] | if length > 0 then add else empty end) else ($r[-1].duration_s // empty) end')"
+  [ -n "$dur" ] || return 0
+  mf_update --arg l "$1" --arg p "$phase" --argjson d "$dur" --argjson f "$AI_ARENA_DEADLINE_FACTOR" --argjson min "${AI_ARENA_DEADLINE_MIN:-0}" \
+    '.deadline = {phase:$p, label:$l, first_s:$d, factor:$f, min_s:$min, limit_s:([(($d * $f) | floor), $min] | max)}'
+  log "candidate $1 finished $phase first (${dur}s): the others get $(mf_get '.deadline.limit_s')s each from the start of their phase"
 }
 
 DEADLINE_STOPPED=""
@@ -462,7 +508,7 @@ enforce_deadline() { # stop the candidates of this phase that ran past the deadl
   [ -n "$limit" ] || return 0
   for l in $(labels); do
     [ "$(cand_get "$l" '.state')" = running ] || continue
-    started="$(cand_get "$l" '.started // empty')"; [ -n "$started" ] || continue
+    started="$(cand_get "$l" '.phase_started // .started // empty')"; [ -n "$started" ] || continue
     el=$(( $(date -u +%s) - $(date -u -d "$started" +%s) ))
     [ "$el" -ge "$limit" ] || continue
     warn "candidate $l ran ${el}s, past the deadline of ${limit}s ($(mf_get '.deadline.factor')x candidate $(mf_get '.deadline.label')): stopping it; its work so far is still judged"
@@ -512,15 +558,49 @@ candidate_reviews_launch() { # label
   done <<< "$specs"
 }
 
+# A review is usable when it has the `## Verdict` section prompts/review.md asks for and no raw
+# tool call: a model that narrates and stops mid tool call leaves text that is no review.
+review_valid() { # review.md
+  grep -qE '^##[[:space:]]*Verdict' "$1" 2>/dev/null && ! grep -qF '<tool_call>' "$1"
+}
+
+review_fill() { # label reviewer_label -> fill <rl>.md from the run output when the reviewer wrote no file
+  local dir; dir="$(cand_get "$1" '.env_dir')/arena-review"
+  [ ! -s "$dir/$2.md" ] || return 0
+  result_text "$(cand_get "$1" ".reviewers[] | select(.label==\"$2\") | .harness")" "$dir/$2-run.json" > "$dir/$2.md" 2>/dev/null || true
+  [ -s "$dir/$2.md" ] || printf 'NO REVIEW PRODUCED (exit %s)\n' "$(cat "$dir/$2-run.exit" 2>/dev/null || echo '?')" > "$dir/$2.md"
+}
+
+review_retry() { # label reviewer_label -> 0 if relaunched (once per reviewer)
+  local l="$1" rl="$2" dir h m container
+  [ "$(cand_get "$l" ".reviewers[] | select(.label==\"$rl\") | .retried // false")" != true ] || return 1
+  dir="$(cand_get "$l" '.env_dir')/arena-review"; [ -s "$dir/$rl-prompt.txt" ] || return 1
+  h="$(cand_get "$l" ".reviewers[] | select(.label==\"$rl\") | .harness")"; m="$(cand_get "$l" ".reviewers[] | select(.label==\"$rl\") | .model // empty")"
+  container="$(container_for "$h" "$(cand_get "$l" '.env_name')")"; container_running "$container" || return 1
+  warn "review $rl of $l is no review (no '## Verdict' section, or a raw tool call): running it once more"
+  mf_update --arg l "$l" --arg r "$rl" '((.candidates[] | select(.label==$l)).reviewers[] | select(.label==$r)).retried = true'
+  review_launch "$container" "$h" "$m" "$rl" "$dir" "$CONTAINER_ROOT/arena-review" "$(cat "$dir/$rl-prompt.txt")"
+}
+
 candidate_reviews_finish() { # wait for the candidate reviews, then put them beside each diff for the judge
-  local start l rl dir pending h stray
+  local start l rl dir pending stray retried
   start="$(date +%s)"
   while :; do
     pending=0
     for l in $(labels); do for rl in $(cand_get "$l" '.reviewers // [] | .[].label'); do
       [ -f "$(cand_get "$l" '.env_dir')/arena-review/$rl-run.exit" ] || pending=$((pending + 1))
     done; done
-    [ "$pending" = 0 ] && break
+    if [ "$pending" = 0 ]; then
+      # Every reviewer finished: one more run for each that left no usable review.
+      retried=0
+      for l in $(labels); do for rl in $(cand_get "$l" '.reviewers // [] | .[].label'); do
+        review_fill "$l" "$rl"
+        review_valid "$(cand_get "$l" '.env_dir')/arena-review/$rl.md" && continue
+        if review_retry "$l" "$rl"; then retried=$((retried + 1)); fi
+      done; done
+      [ "$retried" = 0 ] && break
+      pending="$retried"
+    fi
     if [ "$AI_ARENA_TIMEOUT" -gt 0 ] && [ $(( $(date +%s) - start )) -ge "$AI_ARENA_TIMEOUT" ]; then warn "$pending candidate review(s) still running; judging without them"; break; fi
     [ $(( $(date +%s) - start )) -ge 10 ] || log "waiting for $pending candidate review(s)"
     sleep 10
@@ -529,12 +609,13 @@ candidate_reviews_finish() { # wait for the candidate reviews, then put them bes
     dir="$(cand_get "$l" '.env_dir')/arena-review"
     for rl in $(cand_get "$l" '.reviewers // [] | .[].label'); do
       [ -f "$dir/$rl-run.exit" ] || continue
-      if [ ! -s "$dir/$rl.md" ]; then
-        h="$(cand_get "$l" ".reviewers[] | select(.label==\"$rl\") | .harness")"
-        result_text "$h" "$dir/$rl-run.json" > "$dir/$rl.md" 2>/dev/null || true
-        [ -s "$dir/$rl.md" ] || printf 'NO REVIEW PRODUCED (exit %s)\n' "$(cat "$dir/$rl-run.exit")" > "$dir/$rl.md"
+      review_fill "$l" "$rl"
+      mkdir -p "$ARENA_DIR/candidates/$l"
+      if review_valid "$dir/$rl.md"; then cp "$dir/$rl.md" "$ARENA_DIR/candidates/$l/review-$rl.md"
+      else
+        warn "review $rl of $l is still no review: the judge gets it marked INVALID"
+        { printf 'INVALID REVIEW: this reviewer produced no usable review (no "## Verdict" section, or it stopped in a raw tool call). Ignore it; what follows is its raw output.\n\n'; cat "$dir/$rl.md"; } > "$ARENA_DIR/candidates/$l/review-$rl.md"
       fi
-      mkdir -p "$ARENA_DIR/candidates/$l"; cp "$dir/$rl.md" "$ARENA_DIR/candidates/$l/review-$rl.md"
     done
     if [ -f "$dir/tree-before.txt" ]; then
       # Reviewers read the tree, they must not write in it: anything new would reach the diff.
@@ -650,6 +731,7 @@ gate_candidate() { # label
     fi
     if (cd "$env_dir" && ddev exec -d "$cdir" test -x vendor/bin/phpunit) >/dev/null 2>&1; then
       local any=0 res
+      ensure_profiles_dir "$wt_repo/${docroot%/}"
       for t in $targets; do
         [ -d "$wt_repo/$docroot$t/tests" ] || continue; any=1
         if [ -f "$wt_repo/phpunit.xml" ] || [ -f "$wt_repo/phpunit.xml.dist" ]; then
@@ -790,8 +872,12 @@ cmd_init() {
   echo "$slug"
 }
 
-brief_lint() { # brief.md -> the lines candidates would trip on: lost ssh quoting, git in the container, literal test gates
-  grep -nE "ssh web drush (php:eval|ev|sqlq|sql:query) ['\"]|ssh web (ba)?sh -l?c|git (status|diff)|OK \([0-9]+ test" "$1" || true
+# `ssh web` lands in /var/www/html; with the repository in a subdirectory, vendor/ is under
+# /var/www/html/<repo>, so `ssh web vendor/bin/...` without a cd first fails.
+brief_lint() { # brief.md -> the lines candidates would trip on: lost ssh quoting, git in the container, literal test gates, vendor/ outside the repo
+  local re="ssh web drush (php:eval|ev|sqlq|sql:query) ['\"]|ssh web (ba)?sh -l?c|git (status|diff)|OK \([0-9]+ test"
+  [ "${REPO_REL:-.}" = . ] || re+="|ssh web ['\"]?(\./)?vendor/"
+  grep -nE "$re" "$1" || true
 }
 
 check_brief() { # warn about commands the candidates would trip on
@@ -844,6 +930,7 @@ cmd_draft() { # phase 1: every candidate investigates and writes its own plan
     case "$(cand_get "$l" '.state')" in ready|BLOCKED|FAILED|PARTIAL) ;; running) warn "$l already running"; continue ;; *) warn "$l not ready"; continue ;; esac
     env_dir="$(cand_get "$l" '.env_dir')"; rm -f "$env_dir/arena-plan.md"
     printf '# Arena task: %s\n\n## Task\n%s\n\n%s\n' "$SLUG" "$(mf_get '.task')" "$(mf_get '.description')" > "$env_dir/arena-brief.md"
+    cand_set "$l" phase_started "$(now)"
     launch_candidate "$l" "$prompt" 0
   done
   mf_update '.status = "drafting" | .deadline = null'
@@ -878,14 +965,38 @@ cmd_merge() { # phase 1 ends: the PM turns the plans into the one brief everybod
   printf '%s\n' "$out"
 }
 
+# Every AI container of a new candidate must reach the web container with `ssh web`: drush,
+# tests and the live verification all go through it. Without the agent SSH key a candidate
+# runs whole rounds unable to check anything, so a failure here fails the spawn.
+spawn_preflight() { # label -> 0 when every AI container of the candidate runs `ssh web true`
+  local l="$1" env_name h c own ok=0 try
+  env_name="$(cand_get "$l" '.env_name')"; own="$(cand_get "$l" '.harness')"
+  container_running "$(container_for "$own" "$env_name")" || { warn "candidate $l: its $own container $(container_for "$own" "$env_name") is not running"; return 1; }
+  for h in claude opencode; do
+    c="$(container_for "$h" "$env_name")"; container_running "$c" || continue
+    # The container entrypoint installs the key at start; give it a few seconds.
+    for try in 1 2 3; do
+      if docker exec -u "$(harness_user "$h")" "$c" ssh -o BatchMode=yes -o ConnectTimeout=10 web true < /dev/null > /dev/null 2>&1; then continue 2; fi
+      [ "$try" = 3 ] || sleep "${AI_ARENA_PREFLIGHT_SLEEP:-5}"
+    done
+    warn "candidate $l: 'ssh web true' fails in $c (missing agent SSH key? check the ddev-ai-ssh add-on and .ddev/.agent-ssh-keys in $(cand_get "$l" '.env_dir'))"; ok=1
+  done
+  return $ok
+}
+
 cmd_spawn() {
   mf_require "${1:-}"; shift || true
   local l
   for l in $(resolve_labels "$@"); do
     guard_label "$l"
     case "$(cand_get "$l" '.state')" in init|spawn-failed) ;; *) warn "candidate $l is not in state init; skipping"; continue ;; esac
-    if create_candidate_env "$l"; then cand_set "$l" state ready; log "candidate $l ready: $(cand_get "$l" '.env_dir')"
-    else cand_set "$l" state spawn-failed; warn "spawn failed for $l (fix the cause, then: ai-arena spawn $SLUG $l)"; fi
+    # A spawn that failed only its preflight left a started environment: check it again, do not rebuild it.
+    if ! { [ "$(cand_get "$l" '.state')" = spawn-failed ] && [ -d "$(cand_get "$l" '.env_dir')/.ddev" ]; } && ! create_candidate_env "$l"; then
+      cand_set "$l" state spawn-failed; warn "spawn failed for $l (fix the cause, then: ai-arena spawn $SLUG $l)"
+    elif ! spawn_preflight "$l"; then
+      cand_set "$l" state spawn-failed
+      warn "spawn failed for $l: its environment is up but its AI cannot use the site (see above). Fix it (cd $(cand_get "$l" '.env_dir') && ddev restart), then: ai-arena spawn $SLUG $l"
+    else cand_set "$l" state ready; log "candidate $l ready: $(cand_get "$l" '.env_dir')"; fi
   done
   mf_update '.status = "spawned"'
 }
@@ -923,6 +1034,7 @@ cmd_run() {
       fi
     fi
     p="${prompt//\{\{APPROACH_NOTE\}\}/$note}"
+    cand_set "$l" phase_started "$(now)"
     launch_candidate "$l" "$p" "$resume"
   done
   mf_update '.status = "running" | .deadline = null'
@@ -933,7 +1045,9 @@ cmd_resume() {
   local l="${1:-}" msg="${2:-}"; [ -n "$l" ] && guard_label "$l"; [ -n "$l" ] && [ -n "$msg" ] || die "usage: resume <slug> <label> \"<message>\""
   [ "$(cand_get "$l" '.state')" != "running" ] || die "candidate $l is still running (ai-arena wait $SLUG)"
   [ -n "$(cand_get "$l" '.session // empty')" ] || die "candidate $l has no session to resume"
-  launch_candidate "$l" "$msg"$'\n\n'"When done, rewrite $CONTAINER_ROOT/arena-report.md (STATUS first line) as before." 1
+  local prev=""
+  [ ! -f "$(cand_get "$l" '.env_dir')/arena-report.md" ] || prev=" Your previous report is now $CONTAINER_ROOT/arena-report.prev.md: start from it."
+  launch_candidate "$l" "$msg"$'\n\n'"When done, write $CONTAINER_ROOT/arena-report.md again (STATUS first line), in the same shape as before.$prev" 1
 }
 
 cmd_stop() { # kill a running candidate's harness; settle its state from the report written so far
@@ -1128,7 +1242,15 @@ cmd_promote() {
   while [ $# -gt 0 ]; do case "$1" in --branch) target="${2:?}"; shift 2 ;; --env) env=1; shift ;; --allow-undeclared) allow=1; shift ;; *) die "unknown option $1" ;; esac; done
   local src wt; src="$(cand_get "$l" '.branch')"; wt="$(cand_get "$l" '.env_dir')/$REPO_REL"
   git -C "$REPO_DIR" show-ref --verify --quiet "refs/heads/$src" || die "branch $src does not exist"
-  git -C "$REPO_DIR" show-ref --verify --quiet "refs/heads/$target" && die "branch $target already exists"
+  # A promote that created the branch and then failed (worktree-add for --env) can run again:
+  # same winner and the branch still at the candidate's commit. Anything else is refused.
+  local again=0
+  if git -C "$REPO_DIR" show-ref --verify --quiet "refs/heads/$target"; then
+    { [ "$(mf_get '.winner.label // empty')" = "$l" ] && [ "$(mf_get '.winner.branch // empty')" = "$target" ] \
+      && [ "$(git -C "$REPO_DIR" rev-parse "refs/heads/$target")" = "$(git -C "$REPO_DIR" rev-parse "refs/heads/$src")" ] \
+      && { [ ! -d "$wt" ] || [ -z "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; }; } || die "branch $target already exists"
+    again=1
+  fi
   # Candidates never commit: record their working tree on the tmp branch so the
   # promoted branch carries the work (this is the only commit the tool ever makes).
   if [ -d "$wt" ] && [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
@@ -1144,10 +1266,16 @@ cmd_promote() {
     git -C "$wt" -c user.name="ai-arena" -c user.email="ai-arena@localhost" commit -q -m "arena $SLUG: candidate $l (work in progress, review before merging)"
     log "recorded candidate $l's working tree on $src"
   fi
-  git -C "$REPO_DIR" branch "$target" "$src"
-  mf_update --arg w "$l" --arg t "$target" '.winner = {label:$w, branch:$t} | .status = "promoted"'
-  log "created $target from $src (candidate $l)"
-  if [ "$env" = "1" ]; then
+  if [ "$again" = 1 ]; then
+    log "$target already promoted from $src (candidate $l): continuing"
+  else
+    git -C "$REPO_DIR" branch "$target" "$src"
+    mf_update --arg w "$l" --arg t "$target" '.winner = {label:$w, branch:$t} | .status = "promoted"'
+    log "created $target from $src (candidate $l)"
+  fi
+  if [ "$env" = "1" ] && [ -n "$(mf_get '.winner.env_dir // empty')" ] && [ -d "$(mf_get '.winner.env_dir')" ]; then
+    log "environment already there: $(mf_get '.winner.env_dir')"
+  elif [ "$env" = "1" ]; then
     local d; d="$("$SCRIPT_DIR/worktree-add" --project "$PROJECT" --db "$AI_ARENA_DB" -y "$target" | tail -n1)"
     mf_update --arg d "$d" '.winner.env_dir = $d'; log "environment ready: $d"
   fi
@@ -1166,7 +1294,7 @@ cmd_reveal() {
     mkdir -p "$(dirname "$WINS_LOG")"; [ -f "$WINS_LOG" ] || printf 'ts\tproject\tslug\twinner\tharness\tmodel\tagents\tcost_usd\tduration_s\tcandidates\n' > "$WINS_LOG"
     # One row per arena: reveal can be run again without logging the win twice.
     if awk -F'\t' -v p="$COORD" -v s="$SLUG" '$2 == p && $3 == s { found = 1 } END { exit !found }' "$WINS_LOG"; then log "already logged in $WINS_LOG"; return 0; fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(now)" "$COORD" "$SLUG" "$winner""$(cand_get "$winner" '.harness')" "$(cand_get "$winner" '.model // "(default)"')" \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(now)" "$COORD" "$SLUG" "$winner" "$(cand_get "$winner" '.harness')" "$(cand_get "$winner" '.model // "(default)"')" \
       "$(cand_get "$winner" '.agents // "-"')" "$(cand_get "$winner" '.cost_usd // "-"')" "$(cand_get "$winner" '.duration_s // "-"')" \
       "$(jq -r '[.candidates[] | .harness + ":" + (.model // "default") + (if .agents then "@" + .agents else "" end) + (if .approach then "#" + .approach else "" end) + "=" + (.cost_usd // "-" | tostring) + "$/" + (.duration_s // "-" | tostring) + "s"] | join(",")' "$MANIFEST")" >> "$WINS_LOG"
     log "logged to $WINS_LOG"
@@ -1183,7 +1311,10 @@ cmd_clean() {
     die "the judge picked '$judged' but nothing was promoted; run: ai-arena promote $SLUG $judged (or clean --keep $judged)"
   fi
   for l in $(labels); do
-    keep_branch=0; { [ "$l" = "$keep" ] || [ "$l" = "$winner" ]; } && keep_branch=1
+    # A kept candidate keeps its environment too: its work is uncommitted, so without the
+    # tree its tmp/ branch would hold nothing of it. The promoted winner's tree is committed.
+    [ "$l" != "$keep" ] || { log "keeping candidate $l: $(cand_get "$l" '.env_dir') and $(cand_get "$l" '.branch')"; continue; }
+    keep_branch=0; [ "$l" = "$winner" ] && keep_branch=1
     [ "$(cand_get "$l" '.state')" = "running" ] && { warn "candidate $l is still running; skipping"; continue; }
     remove_candidate_env "$l" "$keep_branch"; cand_set "$l" state cleaned
   done

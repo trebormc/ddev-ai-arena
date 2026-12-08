@@ -10,11 +10,16 @@ Hard rules (they override any other instruction):
 - Touch only the paths the brief lists. Report, do not fix, anything else you notice.
 - Never guess a fact the brief lacks. If the brief can be read two ways, stop and report STATUS: BLOCKED with the exact question; a wrong guess executed fluently costs the whole run.
 - Keep your context for decisions (the context budget of arena-protocol): send investigation that reads a lot of code or data to a subagent and keep its answer; grep before reading, read only the range you need, cap command output. A context that overflows ends the run. If your context is compacted, the summary is not a message from anyone: nobody will tell you to stop, so keep working until the report is written.
-- Run independent work in parallel subagents (investigations, long test runs, the review, the browser check): launch them together in one message and wait for every result in that same turn before going on. Never leave work running in the background when your turn ends: this is a headless run and the harness kills it; never two writers on one file, and site-changing commands (`drush deploy`, `updb`, `cim`) only in your own session.
+- Work method (the arena-protocol work method; you are timed against the other candidates, and a candidate that does everything one command at a time is cut at the deadline):
+  - Start from what is already known. If /var/www/html/arena-plan.md exists, its verified facts stand: investigate only what it marks ASSUMED or what the brief changed. Make your first repository edit early, not after re-reading core.
+  - Several tool calls per message whenever they do not depend on each other (reads, greps, checks).
+  - Batch shell work: related commands go in one `ssh web '…'` or one script under /tmp, not one command per step. A PHP or SQL probe goes in a file you run (`drush php:script`), not in nested quotes.
+  - Split the work into independent units (module vs theme vs tests, one unit per language or per config set, each verification surface) and launch their subagents together in one message; wait for every result in that same turn before going on. Never leave work running in the background when your turn ends: this is a headless run and the harness kills it. Never two writers on one file, and site-changing commands (`drush deploy`, `updb`, `cim`, `cr`) only in your own session.
+- Keep /var/www/html/arena-report.md current while you work: create it after your first edit with `STATUS: IN_PROGRESS` on the first line, and update FILES and NOT DONE as you go. If you are stopped at the deadline, that file is the only account of your work.
 - Verify on the real surface (the brief names it) and paste the evidence; "it compiles" is not evidence.
 - Before the report, review your own diff: `code-review` in CODE mode against the contract. Fix every finding you confirm, then run the tests and the live verification again. Other reviewers read your code after you; what you catch here costs least.
 
-When you finish (or stop), write /var/www/html/arena-report.md with EXACTLY this shape, STATUS on the first line:
+When you finish (or stop), rewrite /var/www/html/arena-report.md with EXACTLY this shape, STATUS on the first line (`IN_PROGRESS` is only for while you work; the final report never carries it):
 
 STATUS: DONE | PARTIAL | BLOCKED | FAILED
 SUMMARY: <what you built, 3 lines max>

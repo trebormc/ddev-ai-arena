@@ -378,6 +378,22 @@ cli_env() {
   assert_output --partial "no main environment found"
 }
 
+@test "lib.sh: ddev_docroot reads the docroot and ensure_profiles_dir creates profiles/ only in a Drupal root" {
+  set -eu -o pipefail
+  . "$SCRIPTS/lib.sh"
+  local env="$TESTDIR/env"
+  mkdir -p "$env/.ddev" "$env/app/web/core"
+  printf 'name: x\ndocroot: app/web/\ntype: drupal\n' > "$env/.ddev/config.yaml"
+  run ddev_docroot "$env"
+  assert_output "app/web"
+  ensure_profiles_dir "$env/app/web"
+  assert [ -d "$env/app/web/profiles" ]
+  # Not a Drupal root (no core/, no index.php): nothing is created.
+  mkdir -p "$env/other"
+  ensure_profiles_dir "$env/other"
+  assert [ ! -e "$env/other/profiles" ]
+}
+
 @test "lib.sh: newest_backup prefers -latest dumps" {
   set -eu -o pipefail
   cli_env; . "$SCRIPTS/lib.sh"
@@ -591,6 +607,192 @@ arena_fixture() { # harness
   assert_failure
 }
 
+# Stubs for settle_candidate_locked: launches are logged, containers run.
+settle_fixture() {
+  arena_fixture opencode
+  eval "$(cli_functions auto_continue compaction_restart settle_candidate_locked launch_candidate session_from_output harness_user harness_cmd deadline_note)"
+  mf_update '.status = "running" | .candidates[0].env_name = "e"'
+  container_for() { echo "ddev-$2-opencode"; }
+  container_running() { return 0; }
+  candidate_reviews_launch() { :; }
+  docker() { echo "docker $*" >> "$TESTDIR/docker.log"; }
+  warn() { echo "warning: $*" >> "$TESTDIR/warn.log"; }
+  log() { :; }
+  AI_ARENA_AUTO_CONTINUE=1 AI_ARENA_DEADLINE_FACTOR=0 CONTAINER_ROOT=/var/www/html REPO_REL=app SLUG=x PROMPTS_DIR="$SCRIPTS/../prompts"
+}
+
+@test "cli: a clean exit with a report still IN_PROGRESS is continued, and the report survives as arena-report.prev.md" {
+  set -eu -o pipefail
+  settle_fixture
+  printf '{"sessionID":"ses_1"}\n' > "$ENV_DIR/arena-run.json"; echo 0 > "$ENV_DIR/arena-run.exit"
+  printf 'STATUS: IN_PROGRESS\nFILES:\nx\n' > "$ENV_DIR/arena-report.md"
+  run settle_candidate_locked a
+  assert_output "running"
+  run cat "$ENV_DIR/arena-report.prev.md"
+  assert_line --index 0 "STATUS: IN_PROGRESS"
+  assert [ ! -f "$ENV_DIR/arena-report.md" ]
+  run cat "$ENV_DIR/arena-prompt.txt"
+  assert_output --partial "/var/www/html/arena-report.prev.md"
+  run grep -c -- "-s ses_1" "$TESTDIR/docker.log"
+  assert_output "1"
+  # Out of continues: an IN_PROGRESS report settles as FAILED.
+  printf 'STATUS: IN_PROGRESS\n' > "$ENV_DIR/arena-report.md"; echo 0 > "$ENV_DIR/arena-run.exit"
+  mf_update '.candidates[0].state = "running"'
+  run settle_candidate_locked a
+  assert_output "FAILED"
+}
+
+@test "cli: compaction.failed restarts a fresh session once per phase, pointed at the plan and the tree" {
+  set -eu -o pipefail
+  settle_fixture
+  printf '%s\n' '{"type":"step_start","sessionID":"ses_1"}' '{"type":"compaction.failed","sessionID":"ses_1"}' > "$ENV_DIR/arena-run.json"
+  echo 1 > "$ENV_DIR/arena-run.exit"; echo plan > "$ENV_DIR/arena-plan.md"
+  run settle_candidate_locked a
+  assert_output "running"
+  # Fresh: no -s <session>, the candidate prompt plus the restart note.
+  run cat "$TESTDIR/docker.log"
+  refute_output --partial "-s ses_1"
+  run cat "$ENV_DIR/arena-prompt.txt"
+  assert_output --partial "RESTART:"
+  assert_output --partial "/var/www/html/arena-plan.md"
+  assert_output --partial "/var/www/html/app already holds the partial work"
+  run cat "$TESTDIR/warn.log"
+  assert_output --partial "compaction.failed"
+  run jq -c '.candidates[0] | {n:.fresh_restarts.running, st:.rounds[0].status}' "$MANIFEST"
+  assert_output '{"n":1,"st":"STOPPED"}'
+  # The second time in the same phase it settles.
+  printf '%s\n' '{"type":"compaction.failed","sessionID":"ses_2"}' > "$ENV_DIR/arena-run.json"; echo 1 > "$ENV_DIR/arena-run.exit"
+  run settle_candidate_locked a
+  assert_output "FAILED"
+}
+
+@test "resume keeps the previous report as arena-report.prev.md and says so" {
+  set -eu -o pipefail
+  git_arena
+  phased_docker
+  local m="$COORD_DIR/arena/x/manifest.json" env; env="$(dirname "$WT")"
+  write_report file.txt
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" resume x a "fix the test"
+  assert_success
+  run head -n1 "$env/arena-report.prev.md"
+  assert_output "STATUS: DONE"
+  assert [ ! -f "$env/arena-report.md" ]
+  run cat "$env/arena-prompt.txt"
+  assert_output --partial "fix the test"
+  assert_output --partial "/var/www/html/arena-report.prev.md"
+  # A fresh run drops it and records when the phase started.
+  echo contract > "$COORD_DIR/arena/x/brief.md"
+  jq '.candidates[0].state = "DONE" | .plan_by = "pm"' "$m" > "$m.tmp" && mv "$m.tmp" "$m"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" run x
+  assert_success
+  assert [ ! -f "$env/arena-report.prev.md" ]
+  run jq -r '.candidates[0].phase_started != null' "$m"
+  assert_output "true"
+}
+
+@test "reveal logs the winner and its harness in separate columns" {
+  set -eu -o pipefail
+  git_arena
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" reveal x
+  assert_success
+  run awk -F'\t' 'NR == 2 { print NF ":" $4 ":" $5 ":" ($10 != "") }' "$HOME/.ddev/ai-arena/wins.tsv"
+  assert_output "10:a:claude:1"
+}
+
+@test "judge reruns a reviewer that left no review once, then marks it INVALID" {
+  set -eu -o pipefail
+  git_arena
+  phased_docker
+  printf '%s\n' ddev-base-arena-claude-code ddev-base-tmp-x-a-claude-code ddev-base-tmp-x-a-opencode > "$TESTDIR/ps"
+  sed -i 's|  ps) printf .*|  ps) cat "$STUB_PS" ;;|' "$TESTDIR/bin/docker"
+  local m="$COORD_DIR/arena/x/manifest.json" env; env="$(dirname "$WT")"
+  export STUB_PS="$TESTDIR/ps" STUB_ENVROOT="$env"
+  jq '.status = "running" | .candidates[0].reviewers = [{label:"self", harness:"claude", model:"opus"}, {label:"x1", harness:"opencode", model:null}]' "$m" > "$m.tmp" && mv "$m.tmp" "$m"
+  mkdir -p "$env/arena-review"
+  printf '## Verdict\nAPPROVED\n' > "$env/arena-review/self.md"
+  printf 'Let me check the module.\n<tool_call><function=shell>\n' > "$env/arena-review/x1.md"
+  for r in self x1; do echo 0 > "$env/arena-review/$r-run.exit"; echo "review prompt $r" > "$env/arena-review/$r-prompt.txt"; done
+  printf 'STATUS: DONE\n' > "$COORD_DIR/arena/x/candidates/a/report.md"
+  : > "$STUB_LOG"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" judge x
+  assert_success
+  assert_output --partial "review x1 of a is no review"
+  assert_output --partial "running it once more"
+  run grep -c -- '-d -u opencode' "$STUB_LOG"
+  assert_output "1"
+  run head -n1 "$COORD_DIR/arena/x/candidates/a/review-x1.md"
+  assert_output --partial "INVALID REVIEW:"
+  run cat "$COORD_DIR/arena/x/candidates/a/review-self.md"
+  assert_output $'## Verdict\nAPPROVED'
+  run jq -r '.candidates[0].reviewers[1].retried' "$m"
+  assert_output "true"
+}
+
+@test "spawn fails a candidate whose AI container cannot run ssh web, and passes once it can" {
+  set -eu -o pipefail
+  git_arena
+  local m="$COORD_DIR/arena/x/manifest.json" env; env="$(dirname "$WT")"
+  mkdir -p "$env/.ddev"
+  printf '#!/usr/bin/env bash\ncase "$1" in ps) echo ddev-base-tmp-x-a-claude-code ;; exec) [ -f "%s/ssh-ok" ] || exit 255 ;; esac\nexit 0\n' "$TESTDIR" > "$TESTDIR/bin/docker"
+  jq '.candidates[0].state = "spawn-failed"' "$m" > "$m.tmp" && mv "$m.tmp" "$m"
+  export AI_ARENA_PREFLIGHT_SLEEP=0
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" spawn x
+  assert_success
+  assert_output --partial "'ssh web true' fails in ddev-base-tmp-x-a-claude-code"
+  run jq -r '.candidates[0].state' "$m"
+  assert_output "spawn-failed"
+  touch "$TESTDIR/ssh-ok"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" spawn x
+  assert_success
+  run jq -r '.candidates[0].state' "$m"
+  assert_output "ready"
+}
+
+@test "promote --env can run again after the environment failed, and still refuses a foreign branch" {
+  set -eu -o pipefail
+  git_arena
+  printf '#!/usr/bin/env bash\ncase "$1" in start) [ -f "%s/ddev-ok" ] || exit 1 ;; esac\nexit 0\n' "$TESTDIR" > "$TESTDIR/bin/ddev"
+  echo 'AI_ARENA_DB=none' > "$COORD_DIR/ai-arena.env"
+  local m="$COORD_DIR/arena/x/manifest.json"
+  echo changed > "$WT/file.txt"
+  write_report file.txt
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" promote x a --env
+  assert_failure
+  run jq -r '.winner.label + ":" + (.winner.env_dir // "none")' "$m"
+  assert_output "a:none"
+  touch "$TESTDIR/ddev-ok"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" promote x a --env
+  assert_success
+  assert_output --partial "already promoted"
+  run jq -r '.winner.env_dir' "$m"
+  assert_output "$COORD_DIR/worktree/base-feature-x"
+  assert [ -d "$COORD_DIR/worktree/base-feature-x/app" ]
+  # A branch that moved away from the candidate's commit is not this promote's.
+  git -C "$COORD_DIR/worktree/base-feature-x/app" -c user.name=t -c user.email=t@t commit -q --allow-empty -m other
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" promote x a
+  assert_failure
+  assert_output --partial "already exists"
+}
+
+@test "clean --keep keeps that candidate's environment and branch" {
+  set -eu -o pipefail
+  git_arena
+  local m="$COORD_DIR/arena/x/manifest.json" env; env="$(dirname "$WT")"
+  echo changed > "$WT/file.txt"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" clean x
+  assert_failure
+  assert_output --partial "nothing was promoted"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" clean x --keep a
+  assert_success
+  assert_output --partial "keeping candidate a"
+  run cat "$WT/file.txt"
+  assert_output "changed"
+  run git -C "$REPO" branch --list tmp/x-a
+  assert_output --partial "tmp/x-a"
+  run jq -r '.candidates[0].state' "$m"
+  assert_output "DONE"
+}
+
 @test "cli: cost_usd stays null when no round reports a cost" {
   set -eu -o pipefail
   arena_fixture claude
@@ -626,6 +828,16 @@ EOF
   run brief_lint "$TESTDIR/clean.md"
   assert_success
   assert_output ""
+
+  # vendor/ without a cd only when the repository is a subdirectory of /var/www/html.
+  printf 'ssh web ./vendor/bin/phpcs web/modules/custom\nssh web vendor/bin/phpunit x\nssh web "cd app && vendor/bin/phpcs"\n' > "$TESTDIR/vendor.md"
+  run brief_lint "$TESTDIR/vendor.md"
+  assert_output ""
+  REPO_REL=app
+  run brief_lint "$TESTDIR/vendor.md"
+  assert_equal "${#lines[@]}" 2
+  assert_line --index 0 --partial "1:ssh web ./vendor/bin/phpcs"
+  assert_line --index 1 --partial "2:ssh web vendor/bin/phpunit"
 }
 
 @test "cli: report_files parses FILES and undeclared_files finds what the report omits" {
@@ -918,13 +1130,47 @@ EOF
   deadline_note a DONE 2>/dev/null
   deadline_note b DONE 2>/dev/null
   run jq -c '.deadline' "$m"
-  assert_output '{"phase":"running","label":"a","first_s":600,"factor":2,"limit_s":1200}'
+  assert_output '{"phase":"running","label":"a","first_s":600,"factor":2,"min_s":0,"limit_s":1200}'
   # A new phase gets its own deadline; factor 0 disables it.
   jq '.status = "drafting"' "$m" > "$m.tmp" && mv "$m.tmp" "$m"
   AI_ARENA_DEADLINE_FACTOR=0; deadline_note b DONE 2>/dev/null
   run jq -r '.deadline.phase' "$m"; assert_output "running"
   AI_ARENA_DEADLINE_FACTOR=1.5; deadline_note b DONE 2>/dev/null
   run jq -c '[.deadline.phase, .deadline.limit_s]' "$m"; assert_output '["drafting",1350]'
+}
+
+@test "cli: the deadline adds up the first finisher's rounds of the phase and never drops below the floor" {
+  set -eu -o pipefail
+  arena_fixture claude
+  eval "$(cli_functions deadline_note)"
+  local m="$MANIFEST"
+  # A planning round before the phase started, then a long run and a short resume in it.
+  jq '.status = "running" | .candidates[0].phase_started = "2026-11-04T14:00:00Z"
+    | .candidates[0].rounds = [{started:"2026-11-04T13:00:00Z", duration_s:3000}, {started:"2026-11-04T14:00:05Z", duration_s:1000}, {started:"2026-11-04T15:00:00Z", duration_s:60}]' "$m" > "$m.tmp" && mv "$m.tmp" "$m"
+  AI_ARENA_DEADLINE_FACTOR=2 AI_ARENA_DEADLINE_MIN=900
+  deadline_note a DONE 2>/dev/null
+  run jq -c '[.deadline.first_s, .deadline.limit_s]' "$m"; assert_output '[1060,2120]'
+  # A 2-minute first finisher: the floor applies.
+  jq '.status = "drafting" | .candidates[0].rounds += [{started:"2026-11-04T16:00:00Z", duration_s:120}] | .candidates[0].phase_started = "2026-11-04T16:00:00Z"' "$m" > "$m.tmp" && mv "$m.tmp" "$m"
+  deadline_note a DONE 2>/dev/null
+  run jq -c '[.deadline.phase, .deadline.first_s, .deadline.limit_s]' "$m"; assert_output '["drafting",120,900]'
+}
+
+@test "wait measures the deadline from the phase start, not from the last resume" {
+  set -eu -o pipefail
+  git_arena
+  phased_docker
+  local m="$COORD_DIR/arena/x/manifest.json" benv="$COORD_DIR/worktree-tmp/base-tmp-x-b"
+  mkdir -p "$benv"
+  # b was resumed a minute ago, but its phase started two hours ago.
+  jq --arg d "$benv" --arg s "$(date -u -d '-1 minute' +%Y-%m-%dT%H:%M:%SZ)" --arg ps "$(date -u -d '-2 hours' +%Y-%m-%dT%H:%M:%SZ)" '.status = "running"
+    | .deadline = {phase:"running", label:"a", first_s:600, factor:2, limit_s:1200}
+    | .candidates += [{label:"b", harness:"opencode", branch:"tmp/x-b", env_name:"base-tmp-x-b", env_dir:$d, state:"running", started:$s, phase_started:$ps}]' "$m" > "$m.tmp" && mv "$m.tmp" "$m"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" wait x --all --interval 1
+  assert_success
+  assert_output --partial "past the deadline of 1200s"
+  run jq -r '.candidates[1].cut' "$m"
+  assert_output "true"
 }
 
 @test "plan stops at ASK_USER without a brief and judge refuses a reply that names no label" {

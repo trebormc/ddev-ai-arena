@@ -201,6 +201,9 @@ if [ "$provision" = "1" ]; then
   log "composer install"
   (cd "$dest" && ddev composer install --no-interaction) || warn "composer install failed"
 fi
+# PHPUnit needs <docroot>/profiles, which a fresh checkout lacks (git keeps no empty directory).
+docroot="$(ddev_docroot "$dest")"
+[ -z "$docroot" ] || ensure_profiles_dir "$dest/$docroot"
 
 # Database.
 db_ready=0

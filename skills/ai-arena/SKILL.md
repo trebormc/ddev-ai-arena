@@ -70,7 +70,12 @@ until nothing is left to act on. Arenas made with
    starts its DDEV project `<base>-tmp-<slug>-<label>`, provisions the database
    (baseline snapshot, newest `backups/` dump, or an export of main) and runs composer
    and drush. Minutes per candidate; run it in the background and keep the user
-   informed. A failed spawn for one label is not fatal: report it, continue.
+   informed. A failed spawn for one label is not fatal: report it, continue. Spawn ends
+   with a preflight: `ssh web true` must work in every AI container of the candidate, or it
+   is `spawn-failed` with the reason (usually a missing agent SSH key). Fix it (`ddev
+   restart` in its environment), then `ai-arena spawn <slug> <label>` re-checks without
+   rebuilding. `resume` keeps the last report as `arena-report.prev.md` and tells the
+   candidate so; `clean --keep <label>` keeps that candidate's environment and branch.
 4. **Plan.** `ai-arena draft <slug>`, then the wait loop (step 7) until no planner is
    `running`. Each candidate investigates its own copy and writes a plan; it changes
    nothing. `merge` warns when a planner changed files or left config in its database
@@ -90,10 +95,17 @@ until nothing is left to act on. Arenas made with
 7. **Wait loop.** `ai-arena wait <slug>` blocks until any candidate changes state
    (`--all` for all; no timeout unless `--timeout S`). Run it in the background and react:
    - `DONE` → keep waiting for the rest. The first `DONE` of a phase sets the **deadline**:
-     every other candidate gets `AI_ARENA_DEADLINE_FACTOR` (default 2) times that time from
-     its own start, and `wait` stops it after that. A stopped candidate is marked `cut`;
+     `AI_ARENA_DEADLINE_FACTOR` (default 2) times that candidate's total time in the phase
+     (all its rounds since `draft`/`run`, resumes included), never less than
+     `AI_ARENA_DEADLINE_MIN` (900 s). Every other candidate is measured from its own phase
+     start (a resume or automatic continue does not restart its clock), and `wait` stops it
+     after that. A stopped candidate is marked `cut`;
      its work so far is still collected, and the judge reads it for grafts (it cannot win).
-     Tell the user when a candidate is cut.
+     Tell the user when a candidate is cut, and how far it got: read its `arena-report.md`
+     (kept current with `STATUS: IN_PROGRESS` while it works), `git status --short` of its
+     tree, and the last text lines of `arena-run.json` (OpenCode: `jq -r 'select(.type=="text")
+     | .part.text'`). Say in one or two lines whether it had done most of the work, barely
+     started, or was stuck on a problem, and what it was doing last.
    - In the implementation phase each candidate has already reviewed and fixed its own diff
      (its report must carry `SELF-REVIEW`, or the `report` gate fails). Each `DONE` or
      `PARTIAL` one then gets **two reviews at once, inside its own environment with its site
@@ -108,6 +120,13 @@ until nothing is left to act on. Arenas made with
    - A candidate whose harness exits cleanly without a report (OpenCode can take an automatic
      compaction for an order to stop) is continued in its session once per phase
      (`AI_ARENA_AUTO_CONTINUE`); `wait` warns when it does. Only after that is it `FAILED`.
+     A report whose first line is `STATUS: IN_PROGRESS` is not final: it counts as no report
+     here, and if the candidate still settles FAILED that partial report is collected for
+     the judge.
+   - An OpenCode run that ends with `compaction.failed` cannot continue its session: `wait`
+     warns and restarts it once per phase in a FRESH session on the same task, pointed at
+     `arena-plan.md`, its previous report (`arena-report.prev.md`) and the partial work in
+     the tree. Never resume a `compaction.failed` session by hand: it fails again.
    - `FAILED` → read `worktree-tmp/<env_name>/arena-run.log` and the report; if the
      cause is environmental (container, DB), fix through `spawn`/`resume`; if the
      candidate gave up, leave it and continue.
@@ -205,7 +224,19 @@ anything skipped. Keep model names out of the judgment narrative until reveal.
 ## Guardrails
 
 - One arena per task; `init --force` only when the user asks to restart. Several
-  arenas can run at once; each has its own slug, sessions, and candidates.
+  arenas can run at once; each has its own slug, sessions, and candidates. When the user
+  names several projects, run one arena per project and drive them in parallel: each verb
+  (`spawn`, `wait`, `merge`, `gate`, `judge`, `graft`, `review`) as one background command
+  per project, not one project after another.
+- The host shell is not the container: it has no `php`, no PyYAML and often no `bc`. Read
+  YAML and JSON with `jq`/`grep`, and run PHP or drush through `ddev exec` from the project
+  directory, in single quotes (`ddev exec 'drush …'`): in double quotes the host shell expands
+  `$var` before DDEV sees it.
+- `ddev start` failing with `unable to create session key: disk quota exceeded` is not the
+  disk: the kernel keyring of root is full because too many containers run
+  (`cat /proc/key-users`, the `0:` line near `maxbytes`). Free it by cleaning finished arenas
+  (`ai-arena clean`) or stopping projects the user agrees to stop; raising
+  `kernel.keys.maxbytes` needs the machine's administrator.
 - Never edit files inside `main/`, `worktree/`, or `worktree-tmp/`; talk to
   candidates through `resume`.
 - Never run git write commands (commit, push, branch deletion) yourself; `promote`

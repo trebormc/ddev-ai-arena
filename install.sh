@@ -93,6 +93,9 @@ if [ ! -f "$HOME/.ddev/ai-arena/config.env" ]; then
 # Once one candidate finishes a phase, the others get this many times its time, then are
 # stopped and judged on what they did (0 disables the deadline).
 #AI_ARENA_DEADLINE_FACTOR=2
+# Floor for that limit, in seconds: a planner that finished in two minutes does not cut the
+# others at four.
+#AI_ARENA_DEADLINE_MIN=900
 
 # Each finished implementation is reviewed in its own environment by a fresh session of its
 # harness and by the other candidates' harnesses (0 disables).

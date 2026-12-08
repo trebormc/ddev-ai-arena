@@ -150,8 +150,9 @@ names the label whose plan was the base.
 Four rules keep it fast without losing what the comparison brings:
 
 - **Deadline.** The first candidate to finish a phase `DONE` sets it: every other one gets
-  `AI_ARENA_DEADLINE_FACTOR` (2) times that time, counted from its own start, and `wait`
-  stops it after that. A stopped candidate is marked `cut` and cannot win, but its work so
+  `AI_ARENA_DEADLINE_FACTOR` (2) times its total time in the phase, never less than
+  `AI_ARENA_DEADLINE_MIN` (900 s), counted from its own phase start (resumes do not restart
+  the clock), and `wait` stops it after that. A stopped candidate is marked `cut` and cannot win, but its work so
   far is still collected: the judge reads it for anything worth porting into the winner.
   In the planning phase, a cut plan can improve the merged brief but never be its base.
 - **Self-review first.** A candidate reviews its own diff with `code-review`, fixes what it
@@ -307,7 +308,7 @@ coordinator's Playwright, a candidate's site is reachable at `http://ddev-<env_n
 review timeout (`AI_ARENA_TIMEOUT`), wait timeout (`AI_ARENA_WAIT_TIMEOUT`, `0` = wait
 forever, the default), database mode, base ref, extra local files, `AI_ARENA_MAIN_ENV`,
 who plans (`AI_ARENA_PLAN_BY`, `candidates` by default), the phase deadline
-(`AI_ARENA_DEADLINE_FACTOR`, `2`; `0` disables it), the candidate reviews (`AI_ARENA_CANDIDATE_REVIEWS`,
+(`AI_ARENA_DEADLINE_FACTOR`, `2`; `0` disables it; floor `AI_ARENA_DEADLINE_MIN`, `900` s), the candidate reviews (`AI_ARENA_CANDIDATE_REVIEWS`,
 `1`), the harnesses that implement in a fresh session reading their own plan instead of
 resuming the planning one (`AI_ARENA_RUN_FRESH`, `opencode`), how many times per phase a
 candidate that exits cleanly without a report is continued in its session

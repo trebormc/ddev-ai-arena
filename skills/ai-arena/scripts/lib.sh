@@ -33,6 +33,20 @@ ddev_name() { # env_dir
   sed -nE 's/^name:[[:space:]]*"?([^"]*)"?[[:space:]]*$/\1/p' "$1/.ddev/config.yaml" | head -n1 || true
 }
 
+# The `docroot:` of a DDEV project directory's config.yaml (relative to it), or nothing.
+ddev_docroot() { # env_dir
+  [ -f "$1/.ddev/config.yaml" ] || return 0
+  sed -nE 's/^docroot:[[:space:]]*"?([^"]*)"?[[:space:]]*$/\1/p' "$1/.ddev/config.yaml" | head -n1 | sed -E 's#/+$##' || true
+}
+
+# Core's tests/bootstrap.php walks <docroot>/profiles and PHPUnit dies when it is missing,
+# which it is in a fresh checkout: git does not keep empty directories. An empty directory
+# does not show in `git status`.
+ensure_profiles_dir() { # drupal_root (the directory that holds core/)
+  [ -d "$1/core" ] || [ -f "$1/index.php" ] || return 0
+  [ -d "$1/profiles" ] || mkdir -p "$1/profiles"
+}
+
 # Lowercase, hyphen-only DDEV-safe name.
 ddev_safe_name() { # text
   printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
