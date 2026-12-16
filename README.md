@@ -270,7 +270,12 @@ reviewer, `citations.md`, `verdict.md`). Every reviewer gets the same mechanical
 inventory: the added lines that reach a sink (`|raw`, SQL built by interpolation,
 `accessCheck(FALSE)`, shell calls, redirects…) and the route table of the touched
 modules, with the outliers among sibling routes flagged. The lead also gets the list of
-cited `file:line` that do not exist in the reviewed tree. Reviewers are blind to each other; the lead does not know which model
+cited `file:line` that do not exist in the reviewed tree. When the verdict's Act on or
+Consider holds security items, a fresh session of the lead's harness tries to refute each
+one below high severity (a control on the path, input the attacker does not control, no
+path, pre-existing, no gain) and appends `## Security check` to `verdict.md`; `unclear`
+keeps the item. High findings are not second-checked: in published measurements that
+check discards more real defects than false ones. Reviewers are blind to each other; the lead does not know which model
 wrote which review. Default panel: `AI_ARENA_REVIEWERS` in the config.
 
 ### Ordinary environments
@@ -319,7 +324,7 @@ review timeout (`AI_ARENA_TIMEOUT`), wait timeout (`AI_ARENA_WAIT_TIMEOUT`, `0` 
 forever, the default), database mode, base ref, extra local files, `AI_ARENA_MAIN_ENV`,
 who plans (`AI_ARENA_PLAN_BY`, `candidates` by default), the phase deadline
 (`AI_ARENA_DEADLINE_FACTOR`, `2`; `0` disables it; floor `AI_ARENA_DEADLINE_MIN`, `900` s), the candidate reviews (`AI_ARENA_CANDIDATE_REVIEWS`,
-`1`), the harnesses that implement in a fresh session reading their own plan instead of
+`1`), the security check after a review's synthesis (`AI_ARENA_VERIFY_SECURITY`, `1`), the harnesses that implement in a fresh session reading their own plan instead of
 resuming the planning one (`AI_ARENA_RUN_FRESH`, `opencode`), how many times per phase a
 candidate that exits cleanly without a report is continued in its session
 (`AI_ARENA_AUTO_CONTINUE`, `1`; `0` fails it at once), how old a final report may be while

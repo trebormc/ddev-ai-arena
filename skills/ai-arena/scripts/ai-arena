@@ -47,6 +47,9 @@ AI_ARENA_DEADLINE_FACTOR=2
 # the others at 4.
 AI_ARENA_DEADLINE_MIN=900
 AI_ARENA_CANDIDATE_REVIEWS=1
+# After the lead synthesis of `review`, a fresh PM session tries to refute the security items
+# of Act on and Consider below high severity (0 disables).
+AI_ARENA_VERIFY_SECURITY=1
 # Harnesses that implement in a fresh session instead of resuming their planning session
 # (space or comma separated). OpenCode compacts a long planning context early and can fail
 # when a compaction does not fit; a fresh session reads its own plan file instead.
@@ -566,6 +569,13 @@ src_info_name() { # dir -> machine name of the extension whose *.info.yml is in 
     *) f="$(compgen -G "$SRC_ROOT/$1/*.info.yml" | head -n1 || true)" ;;
   esac
   [ -z "$f" ] || basename "$f" .info.yml
+}
+
+verdict_security_items() { # verdict.md -> the Act on / Consider items that look like security findings
+  awk '
+    /^## / { s = ($0 ~ /^## (Act on|Consider)[ ]*$/) ; next }
+    s && /^([-*]|[0-9]+[.)])[ ]/ { print }
+  ' "$1" | grep -iE 'secur|access (bypass|check|control)|bypass|csrf|xss|inject|escap|\|raw|sanitiz|permission|privilege|unauthori|anonymous|open redirect|ssrf|upload|traversal|leak|unserializ|accesscheck|_access|cache.?context' || true
 }
 
 diff_files() { awk '/^\+\+\+ b\// { print substr($2, 3) }' "$1" | sort -u; }
@@ -1791,6 +1801,26 @@ cmd_review() {
   log "lead synthesis ($harness${model:+ $model}) ..."
   docker exec -u "$user" -w "$CONTAINER_ROOT" "$container" bash -c "$cmd" < /dev/null > "$out" 2> "$logf" || warn "lead call exited non-zero; see $logf"
   [ -s "$dir/verdict.md" ] || result_text "$harness" "$out" > "$dir/verdict.md" 2>/dev/null || true
+  # Second check of the security items below high severity, in a fresh session that only refutes.
+  if [ "${AI_ARENA_VERIFY_SECURITY:-1}" = 1 ] && [ -s "$dir/verdict.md" ]; then
+    verdict_security_items "$dir/verdict.md" > "$dir/security-items.md"
+    if [ -s "$dir/security-items.md" ]; then
+      log "security check of $(wc -l < "$dir/security-items.md") item(s) ($harness${model:+ $model}) ..."
+      sed -e "s|{{VERDICT}}|$cdir/verdict.md|g" -e "s|{{ITEMS}}|$cdir/security-items.md|g" -e "s|{{DIFF}}|$cdir/diff.patch|g" \
+        -e "s|{{TREE}}|$tree_c|g" -e "s|{{OUT}}|$cdir/security-check.md|g" "$PROMPTS_DIR/verify-security.md" > "$dir/security-prompt.txt"
+      cmd="$(harness_cmd "$harness" "$model" "" "$cdir/security-prompt.txt")"
+      docker exec -u "$user" -w "$CONTAINER_ROOT" "$container" bash -c "$cmd" < /dev/null > "$dir/security-run.json" 2> "$dir/security-run.log" \
+        || warn "security check exited non-zero; see $dir/security-run.log"
+      if [ -s "$dir/security-check.md" ]; then
+        { printf '\n## Security check\n\nA fresh session tried to refute each security item below high severity; `unclear` keeps the item where it is. Move a `refuted` item to Dismissed and a `pre-existing` one to Noted only after reading the line it cites.\n\n'
+          cat "$dir/security-check.md"; } >> "$dir/verdict.md"
+      else
+        warn "the security check wrote nothing: the verdict stands unchecked ($dir/security-run.log)"
+      fi
+    else
+      rm -f "$dir/security-items.md"
+    fi
+  fi
   if [ -n "$env" ]; then
     # Reviewers read the tree, they must not write in it: anything new here would reach the branch.
     changed_files "$env/$REPO_REL" > "$dir/tree-after.txt"

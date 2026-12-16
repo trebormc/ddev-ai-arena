@@ -101,6 +101,10 @@ if [ ! -f "$HOME/.ddev/ai-arena/config.env" ]; then
 # harness and by the other candidates' harnesses (0 disables).
 #AI_ARENA_CANDIDATE_REVIEWS=1
 
+# After a review's lead synthesis, a fresh PM session tries to refute the security items
+# below high severity and its result is appended to verdict.md (0 disables).
+#AI_ARENA_VERIFY_SECURITY=1
+
 # Harnesses that implement in a fresh session, reading their own plan file, instead of
 # resuming their planning session (comma separated; empty resumes every harness).
 #AI_ARENA_RUN_FRESH=opencode

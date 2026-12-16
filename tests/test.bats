@@ -1851,3 +1851,37 @@ M
   run grep -c 'review_prompt .*inventory.md' "$SCRIPTS/ai-arena"
   assert_output 2
 }
+
+@test "review security check: only top-level security items of Act on and Consider are picked" {
+  set -eu -o pipefail
+  cli_env
+  eval "$(cli_functions verdict_security_items)"
+  cat > "$TESTDIR/verdict.md" <<'V'
+## Verdict
+NEEDS IMPROVEMENT: the delete route has no CSRF token.
+
+## Act on
+1. **The delete route has no CSRF token.** (r1, r2) `demo.routing.yml:9`
+2. **The total is off by one.** (r1) `src/Counter.php:12`
+   - The route keeps its `_permission` requirement, so access is fine.
+
+## Consider
+- **Listing bypasses entity access for unpublished items.** (r2) `src/List.php:40`
+- **Rename the service.** (r1)
+
+## Noted
+- **XSS through |raw in an admin-only template.** (r2)
+
+## Dismissed
+- **SQL injection in the search.** Placeholders are used.
+V
+  run verdict_security_items "$TESTDIR/verdict.md"
+  assert_success
+  assert_line --index 0 --partial 'The delete route has no CSRF token'
+  assert_line --index 1 --partial 'Listing bypasses entity access'
+  assert_equal "${#lines[@]}" 2
+  printf '## Act on\n1. **The total is off by one.**\n' > "$TESTDIR/plain.md"
+  run verdict_security_items "$TESTDIR/plain.md"
+  assert_success
+  assert_output ''
+}

@@ -219,7 +219,10 @@ token cost: `inventory.md` (added lines that reach a sink, and the route table o
 touched modules with outliers flagged: a state-changing route without the CSRF token its
 siblings carry, a route open to everyone) goes to every reviewer, candidate reviews
 included; `citations.md` (cited `file:line` that do not exist) goes to the lead. Both are
-candidate lists, never a verdict.
+candidate lists, never a verdict. When security items reach Act on or Consider, a fresh
+session tries to refute those below high severity and appends `## Security check` to the
+verdict: report a `refuted` or `pre-existing` item with the line it cites, never drop it
+silently; `unclear` stays where the lead put it.
 
 ## Ordinary environments (no arena)
 
