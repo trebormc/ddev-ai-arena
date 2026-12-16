@@ -203,6 +203,7 @@ ai-arena promote add-a-handling-fee b --env
 | `wait <slug> [--all] [--timeout S] [--interval S]` | Blocks until a state change, with no timeout unless `--timeout S` or `AI_ARENA_WAIT_TIMEOUT` (poll every `--interval` seconds, default 15); prints JSON. Enforces the phase deadline and starts the reviews of each finished implementation inside its own environment |
 | `stop <slug> <label...>` | Kills a running candidate's harness (TERM, then KILL) and settles its state from the report it wrote; use it for a dead provider or a run that never exits |
 | `status <slug> [--json]` | Candidate states, gates, branches |
+| `status --all [--root <dir>] [--cleaned]` | Every arena of every project under one directory, read from the files only: phase, idle time, candidate states, the next verb, runs still alive after their final report |
 | `resume <slug> <label> "<msg>"` | Continues a candidate's session (answers, new instructions) |
 | `pm <slug> "<msg>"` | Talks to the PM session; prints its parsed verdict |
 | `gate <slug> [label...]` | Site bootstrap, config (unexported config changes fail unless the brief says `Config changes: allowed`), PHPStan, PHPCS, PHPUnit on changed custom modules, inside each candidate |
@@ -315,7 +316,8 @@ resuming the planning one (`AI_ARENA_RUN_FRESH`, `opencode`), how many times per
 candidate that exits cleanly without a report is continued in its session
 (`AI_ARENA_AUTO_CONTINUE`, `1`; `0` fails it at once), how old a final report may be while
 its run is still alive before `status` and `wait` flag it (`AI_ARENA_LINGER_HINT`, `600` s;
-a hint only, nothing is stopped) and the review panel
+a hint only, nothing is stopped), the directory `status --all` scans
+(`AI_ARENA_PROJECTS_ROOT`; default the coordinator's parent directory) and the review panel
 (`AI_ARENA_REVIEWERS`). Candidate
 models are applied through each environment's `.ddev/.env.agents` (the cascade
 `ddev-agents-sync` already honours) plus the harness's `--model` flag.

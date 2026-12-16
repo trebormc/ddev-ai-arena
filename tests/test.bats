@@ -1645,3 +1645,34 @@ make_skill() { # repo name
   assert_success
   assert [ ! -d "$env" ]
 }
+
+@test "status --all lists the arenas of every project from the files alone, with the next step" {
+  set -eu -o pipefail
+  local root="$TESTDIR/projects" env="$TESTDIR/projects/p1/worktree-tmp/p1-tmp-x-a"
+  mkdir -p "$root/p1/.ddev" "$root/p1/arena/x" "$root/p1/arena/old" "$root/p2/arena/y" "$env"
+  printf 'name: p1-arena\n' > "$root/p1/.ddev/config.yaml"
+  jq -n --arg d "$env" '{slug:"x", status:"running", coordinator:"p1-arena", candidates:[{label:"a", state:"running", env_dir:$d}, {label:"b", state:"DONE"}]}' > "$root/p1/arena/x/manifest.json"
+  jq -n '{slug:"old", status:"cleaned", coordinator:"p1-arena", candidates:[{label:"a", state:"cleaned"}]}' > "$root/p1/arena/old/manifest.json"
+  jq -n '{slug:"y", status:"grafted", coordinator:"p2-arena", candidates:[{label:"a", state:"cleaned"}], winner:{label:"a"}, reviews:[{dir:"r"}]}' > "$root/p2/arena/y/manifest.json"
+  printf 'STATUS: DONE\nFILES:\nf\n' > "$env/arena-report.md"
+  touch -d '-20 minutes' "$env/arena-report.md" "$root/p1/arena/x/manifest.json"
+
+  # From inside a coordinator its parent is the root; no container tool is stubbed or needed.
+  cd "$root/p1"
+  run "$SCRIPTS/ai-arena" status --all
+  assert_success
+  assert_line --regexp '^p1 +x +running +20m +a:running b:DONE +a report 20 min old, still running$'
+  assert_line --regexp '^p2 +y +grafted .* winner a: reveal$'
+  refute_line --regexp '^p1 +old '
+
+  # Once revealed (wins.tsv), the next step is clean; --cleaned shows cleaned arenas too.
+  mkdir -p "$HOME/.ddev/ai-arena"
+  printf 'ts\tproject\tslug\n2026\tp2-arena\ty\n' > "$HOME/.ddev/ai-arena/wins.tsv"
+  run "$SCRIPTS/ai-arena" status --all --root "$root" --cleaned
+  assert_success
+  assert_line --regexp '^p2 +y +grafted .* winner a: reviewed and revealed, clean when merged$'
+  assert_line --regexp '^p1 +old +cleaned '
+
+  run "$SCRIPTS/ai-arena" status --all --root "$TESTDIR/nothing-here"
+  assert_failure
+}

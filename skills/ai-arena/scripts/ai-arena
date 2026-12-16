@@ -108,6 +108,9 @@ Usage: ai-arena [--project <dir>] <command> [args]      (default project: curren
   stop <slug> <label...>                   Kill a running candidate's harness and settle its state
                                            from the report it has written so far
   status <slug> [--json]                   Show candidate states
+  status --all [--root <dir>] [--cleaned]  Every arena of every project under <dir> (default
+                                           AI_ARENA_PROJECTS_ROOT, else the coordinator's parent):
+                                           phase, idle minutes, candidate states, next step
   resume <slug> <label> "<message>"        Continue a candidate's session with a message
   pm <slug> "<message>"                    Send a message to the PM session, print its verdict
   gate <slug> [label...]                   Mechanical gates (site, config, phpstan, phpcs, phpunit,
@@ -1154,6 +1157,63 @@ cmd_status() {
   fi
 }
 
+overview_next() { # manifest status -> the next verb once an arena has a winner (empty otherwise)
+  local w
+  case "$2" in
+    judged) echo "winner $(jq -r '.judge.winner // "?"' "$1"): promote" ;;
+    promoted|grafted)
+      w="$(jq -r '.winner.label // "?"' "$1")"
+      if [ "$(jq -r '.reviews // [] | length' "$1")" = 0 ]; then echo "winner $w: review --arena"
+      elif ! awk -F'\t' -v p="$(jq -r '.coordinator' "$1")" -v s="$(jq -r '.slug' "$1")" '$2 == p && $3 == s { f = 1 } END { exit !f }' "$WINS_LOG" 2>/dev/null; then echo "winner $w: reveal"
+      else echo "winner $w: reviewed and revealed, clean when merged"; fi ;;
+  esac
+}
+
+# status --all: every arena of every project under one root, read from the files only (no
+# ddev, no docker, no coordinator needed), so the session that drives several arenas can say
+# what is running where without being asked. Cleaned arenas are hidden unless --cleaned.
+cmd_status_all() {
+  local root="" cleaned=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --root) root="$2"; shift 2 ;; --cleaned) cleaned=1; shift ;;
+    *) die "usage: status --all [--root <dir>] [--cleaned]" ;; esac; done
+  # shellcheck disable=SC1090
+  [ -f "$GLOBAL_CONFIG" ] && { set -a; . "$GLOBAL_CONFIG"; set +a; }
+  if [ -z "$root" ]; then
+    root="${AI_ARENA_PROJECTS_ROOT:-}"
+    # From inside a coordinator, its siblings are the other projects.
+    [ -n "$root" ] || { if [ -f "$PWD/.ddev/config.yaml" ]; then root="$(dirname "$PWD")"; else root="$PWD"; fi; }
+  fi
+  [ -d "$root" ] || die "no directory $root"
+  local m now n=0 st proj cands last f age lg l lingering
+  now="$(date +%s)"
+  printf '%-22s %-32s %-10s %-6s %-30s %s\n' PROJECT ARENA PHASE IDLE CANDIDATES NOTE
+  shopt -s nullglob
+  for m in "$root"/*/arena/*/manifest.json; do
+    st="$(jq -r '.status' "$m")"
+    [ "$st" != cleaned ] || [ "$cleaned" = 1 ] || continue
+    MANIFEST="$m"; SLUG="$(jq -r '.slug' "$m")"
+    proj="$(basename "$(dirname "$(dirname "$(dirname "$m")")")")"
+    cands="$(jq -r '[(.candidates + [.final // empty])[] | "\(.label):\(.state)"] | join(" ")' "$m")"
+    # Idle = time since the newest of the manifest and the candidates' reports changed.
+    last="$(stat -c %Y "$m")"
+    for f in $(jq -r '(.candidates + [.final // empty])[] | .env_dir // empty | . + "/arena-report.md"' "$m"); do
+      [ -f "$f" ] && [ "$(stat -c %Y "$f")" -gt "$last" ] && last="$(stat -c %Y "$f")"
+    done
+    age=$(( (now - last) / 60 ))
+    if [ "$age" -lt 60 ]; then age="${age}m"; elif [ "$age" -lt 2880 ]; then age="$((age / 60))h"; else age="$((age / 1440))d"; fi
+    lingering=""
+    for l in $(jq -r '(.candidates + [.final // empty])[] | select(.state == "running") | .label' "$m"); do
+      lg="$(lingering_report "$l")"; [ -z "$lg" ] || lingering+="${lingering:+, }$l report ${lg#* } min old, still running"
+    done
+    [ -n "$lingering" ] || lingering="$(overview_next "$m" "$st")"
+    printf '%-22s %-32s %-10s %-6s %-30s %s\n' "${proj:0:22}" "${SLUG:0:32}" "$st" "$age" "$cands" "$lingering"
+    n=$((n + 1))
+  done
+  shopt -u nullglob
+  [ "$n" -gt 0 ] || echo "(no arenas under $root$([ "$cleaned" = 1 ] || echo ' apart from cleaned ones'))"
+}
+
 final_review_state() { # whether the last `review --arena` read the code as it is now
   local env last; env="$(mf_get '.winner.env_dir // empty')"; last="$(mf_get '.reviews // [] | last | .diff_sha // empty')"
   if [ -z "$last" ]; then echo "not reviewed (ai-arena review --arena $SLUG)"
@@ -1546,6 +1606,8 @@ PROJECT=""
 while [ $# -gt 0 ]; do case "$1" in --project) PROJECT="$2"; shift 2 ;; *) break ;; esac; done
 cmd="${1:-}"; shift || true
 case "$cmd" in ""|-h|--help|help) usage; exit 0 ;; --version) echo "$VERSION"; exit 0 ;; esac
+# Read-only overview of every project: no coordinator, ddev or docker needed.
+if [ "$cmd" = status ] && [ "${1:-}" = "--all" ]; then shift; need jq; cmd_status_all "$@"; exit 0; fi
 need git; need jq; need ddev; need docker
 resolve_project
 case "$cmd" in

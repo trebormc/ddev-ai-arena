@@ -13,7 +13,7 @@ description: >-
   Examples:
   - user: "lanza una arena para añadir la tasa de gestión al total, tres candidatos" -> up, init, spawn, draft, merge, run, wait loop, judge, promote --env, graft, review --arena, reveal, clean
   - user: "arena this task with claude:opus and opencode" -> same with --candidates
-  - user: "¿cómo va la arena?" -> ai-arena status, summarise
+  - user: "¿cómo va la arena?" -> ai-arena status --all, summarise in three lines
   - user: "crea un entorno para la rama feature/DREP-123" -> worktree-add feature/DREP-123
   - user: "elimina el entorno de la rama feature/DREP-123" -> worktree-remove feature/DREP-123
   - user: "revisa la rama feature/x con varios modelos" -> ai-arena review --branch feature/x
@@ -253,6 +253,13 @@ anything skipped. Keep model names out of the judgment narrative until reveal.
   Tell the user the branch carries one work-in-progress commit to review and squash.
 - If `wait` times out or this session is interrupted, `ai-arena status <slug>`
   reattaches: candidates ran detached and their state is on disk.
+- Keep the user informed without being asked. While anything runs, every reply that follows
+  a notification (a background verb finished, `wait` returned) is three lines: what changed,
+  what is still running and for how long, what the user can do now (usually nothing). With
+  more than one arena, or when the user asks how things are going ("¿cómo va?", "¿has
+  terminado?"), run `ai-arena status --all` first and answer from its table: it reads every
+  project's manifests and reports from disk, needs no coordinator, and names the next verb of
+  each arena and any run still alive after its final report.
 - Never kill candidate processes by hand inside a container: `ai-arena stop` is the
   only way, because the run wrapper that records the exit code must survive the kill.
 - Questions to the user are the exception. Most BLOCKED questions are answered by
