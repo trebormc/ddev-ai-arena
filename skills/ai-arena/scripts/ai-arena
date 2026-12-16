@@ -25,7 +25,7 @@ WINS_LOG="${HOME}/.ddev/ai-arena/wins.tsv"
 GLOBAL_CONFIG="${HOME}/.ddev/ai-arena/config.env"
 # What a reviewer is told about the site it can use ({{RUNTIME}} in prompts/review.md).
 REVIEW_OFFLINE="You have no running Drupal and cannot run drush or tests; say what you would have run."
-REVIEW_LIVE="This environment runs the site of the code under review, with its own database: use it. Run the tests the change touches and the live verification of the brief, query with \`ssh web drush ...\`, open the pages, and confirm or refute each finding by running it; paste the command and its output beside the finding. Never change code, config or modules (no cim, cex, en, pmu, updb, cr is fine); name any content you create for a probe with the prefix arena-review- and delete it when done. Another reviewer may be using the same site at the same time."
+REVIEW_LIVE="This environment runs the site of the code under review, with its own database: use it. Run the tests the change touches and the live verification of the brief, query with \`ssh web drush ...\`, open the pages, and confirm or refute each finding by running it; paste the command and its output beside the finding. Never change code, config or modules (no cim, cex, en, pmu, updb, cr is fine); name any content you create for a probe with the prefix arena-review- and delete it when done. Scratch files and test databases go under /tmp, outside the project tree: PHPUnit on SQLite takes SIMPLETEST_DB=sqlite://localhost//tmp/arena-review.sqlite, never a path under web/ or the repository. Wrap one-off probes in \`timeout 60\` with stdin given explicitly (a heredoc, or \`</dev/null\`), and leave no command running when you write the review: the run does not end while one does. Another reviewer may be using the same site at the same time."
 
 # ---------------------------------------------------------------------------
 # Defaults, then ~/.ddev/ai-arena/config.env, then <project>/ai-arena.env
@@ -54,6 +54,9 @@ AI_ARENA_RUN_FRESH="opencode"
 # Automatic continues per candidate and phase when a harness ends cleanly (exit 0) without a
 # report: after an automatic compaction a model can take the summary for an order to stop.
 AI_ARENA_AUTO_CONTINUE=1
+# Seconds a final report (any STATUS but IN_PROGRESS) may sit while its run is still alive
+# before `status` and `wait` flag it. Only a hint: nothing is stopped without the user.
+AI_ARENA_LINGER_HINT=600
 AI_ARENA_AGENTS_REPO="https://github.com/trebormc/drupal-ai-agents.git"
 
 log()  { printf '==> %s\n' "$*" >&2; }
@@ -379,7 +382,7 @@ launch_candidate() { # label prompt_text resume(0|1) [keep_report(0|1), default:
   cmd="$(harness_cmd "$harness" "$model" "$session" "$CONTAINER_ROOT/arena-prompt.txt")"
   docker exec -d -u "$user" -w "$CONTAINER_ROOT" "$container" \
     bash -c "{ $cmd; } > $CONTAINER_ROOT/arena-run.json 2> $CONTAINER_ROOT/arena-run.log; echo \$? > $CONTAINER_ROOT/arena-run.exit"
-  cand_set "$label" state running; cand_set "$label" started "$(now)"; cand_set_json "$label" cut false
+  cand_set "$label" state running; cand_set "$label" started "$(now)"; cand_set_json "$label" cut false; cand_set_json "$label" lingering false
   log "candidate $label running in $container ($harness${model:+ $model}${session:+, resumed})"
 }
 
@@ -623,6 +626,24 @@ candidate_reviews_finish() { # wait for the candidate reviews, then put them bes
       [ -z "$stray" ] || warn "a reviewer of $l left files in its tree (remove them, then gate again):"$'\n'"$stray"
     fi
   done
+}
+
+# OpenCode 2 moves a command that runs past 120 s into the background, and `opencode run` does
+# not exit until every background job ends: one hung probe keeps a run alive long after its
+# final report. Flag it for the user; stopping it is their call (ai-arena stop).
+lingering_report() { # label -> "<STATUS> <minutes>" when the final report is old enough and the run goes on
+  local env_dir report st age
+  env_dir="$(cand_get "$1" '.env_dir')"; report="$env_dir/arena-report.md"
+  [ -f "$report" ] && [ ! -f "$env_dir/arena-run.exit" ] || return 0
+  st="$( { grep -E '^STATUS:' "$report" || true; } | head -n1 | sed -E 's/^STATUS:[[:space:]]*//' | tr '[:lower:]' '[:upper:]' | tr -d '[:space:]')"
+  case "$st" in DONE|BLOCKED|FAILED|PARTIAL) ;; *) return 0 ;; esac
+  age=$(( $(date +%s) - $(stat -c %Y "$report") ))
+  [ "$age" -ge "${AI_ARENA_LINGER_HINT:-600}" ] || return 0
+  printf '%s %s' "$st" "$((age / 60))"
+}
+
+lingering_warn() { # label "<STATUS> <minutes>"
+  warn "candidate $1 wrote its final report (STATUS: ${2% *}) ${2#* } min ago but its run has not ended: a command it left running keeps it alive (OpenCode waits for background jobs). With the user's agreement: ai-arena stop $SLUG $1"
 }
 
 status_json() {
@@ -965,13 +986,12 @@ cmd_merge() { # phase 1 ends: the PM turns the plans into the one brief everybod
   printf '%s\n' "$out"
 }
 
-# Every AI container of a new candidate must reach the web container with `ssh web`: drush,
-# tests and the live verification all go through it. Without the agent SSH key a candidate
-# runs whole rounds unable to check anything, so a failure here fails the spawn.
-spawn_preflight() { # label -> 0 when every AI container of the candidate runs `ssh web true`
-  local l="$1" env_name h c own ok=0 try
-  env_name="$(cand_get "$l" '.env_name')"; own="$(cand_get "$l" '.harness')"
-  container_running "$(container_for "$own" "$env_name")" || { warn "candidate $l: its $own container $(container_for "$own" "$env_name") is not running"; return 1; }
+# Every AI container of an environment an agent works in must reach the web container with
+# `ssh web`: drush, tests and the live verification all go through it. Without the agent SSH
+# key an agent runs whole rounds unable to check anything, so a failure here stops the verb.
+env_preflight() { # env_name own_harness env_dir what -> 0 when every AI container runs `ssh web true`
+  local env_name="$1" own="$2" env_dir="$3" what="$4" h c ok=0 try
+  container_running "$(container_for "$own" "$env_name")" || { warn "$what: its $own container $(container_for "$own" "$env_name") is not running"; return 1; }
   for h in claude opencode; do
     c="$(container_for "$h" "$env_name")"; container_running "$c" || continue
     # The container entrypoint installs the key at start; give it a few seconds.
@@ -979,9 +999,22 @@ spawn_preflight() { # label -> 0 when every AI container of the candidate runs `
       if docker exec -u "$(harness_user "$h")" "$c" ssh -o BatchMode=yes -o ConnectTimeout=10 web true < /dev/null > /dev/null 2>&1; then continue 2; fi
       [ "$try" = 3 ] || sleep "${AI_ARENA_PREFLIGHT_SLEEP:-5}"
     done
-    warn "candidate $l: 'ssh web true' fails in $c (missing agent SSH key? check the ddev-ai-ssh add-on and .ddev/.agent-ssh-keys in $(cand_get "$l" '.env_dir'))"; ok=1
+    warn "$what: 'ssh web true' fails in $c (missing agent SSH key? check the ddev-ai-ssh add-on and .ddev/.agent-ssh-keys in $env_dir)"; ok=1
   done
   return $ok
+}
+
+# The first `ddev start` of a new environment can race the agent SSH key: `ssh web` fails
+# from the AI containers until the project restarts. One restart, then the verdict.
+env_preflight_restart() { # env_name own_harness env_dir what
+  env_preflight "$@" && return 0
+  log "$4: restarting $3 once (the agent SSH key can miss the first start)"
+  (cd "$3" && ddev restart) >&2 || warn "$4: ddev restart failed in $3"
+  env_preflight "$@"
+}
+
+spawn_preflight() { # label
+  env_preflight_restart "$(cand_get "$1" '.env_name')" "$(cand_get "$1" '.harness')" "$(cand_get "$1" '.env_dir')" "candidate $1"
 }
 
 cmd_spawn() {
@@ -995,7 +1028,7 @@ cmd_spawn() {
       cand_set "$l" state spawn-failed; warn "spawn failed for $l (fix the cause, then: ai-arena spawn $SLUG $l)"
     elif ! spawn_preflight "$l"; then
       cand_set "$l" state spawn-failed
-      warn "spawn failed for $l: its environment is up but its AI cannot use the site (see above). Fix it (cd $(cand_get "$l" '.env_dir') && ddev restart), then: ai-arena spawn $SLUG $l"
+      warn "spawn failed for $l: its environment is up but its AI cannot use the site, even after a restart (see above). Fix it, then: ai-arena spawn $SLUG $l"
     else cand_set "$l" state ready; log "candidate $l ready: $(cand_get "$l" '.env_dir')"; fi
   done
   mf_update '.status = "spawned"'
@@ -1084,14 +1117,19 @@ stop_candidate() { # label -> kill its harness, then settle its state from the r
 
 cmd_wait() {
   mf_require "${1:-}"; shift || true
-  local all=0 timeout="$AI_ARENA_WAIT_TIMEOUT" interval=15 start l st changed
+  local all=0 timeout="$AI_ARENA_WAIT_TIMEOUT" interval=15 start l st changed lg
   while [ $# -gt 0 ]; do case "$1" in --all) all=1; shift ;; --timeout) timeout="$2"; shift 2 ;; --interval) interval="$2"; shift 2 ;; *) die "unknown option $1" ;; esac; done
   start="$(date +%s)"
   while :; do
     changed=0
     for l in $(labels); do
       [ "$(cand_get "$l" '.state')" = "running" ] || continue
-      st="$(settle_candidate "$l")"; [ "$st" = "running" ] || { changed=1; log "candidate $l -> $st"; }
+      st="$(settle_candidate "$l")"; [ "$st" = "running" ] || { changed=1; log "candidate $l -> $st"; continue; }
+      # Flagged once per run, and `wait` returns so the host can ask the user.
+      lg="$(lingering_report "$l")"
+      if [ -n "$lg" ] && [ "$(cand_get "$l" '.lingering // false')" != true ]; then
+        lingering_warn "$l" "$lg"; cand_set_json "$l" lingering true; changed=1
+      fi
     done
     enforce_deadline; [ -z "$DEADLINE_STOPPED" ] || changed=1
     [ "$changed" = "1" ] && [ "$all" = "0" ] && break
@@ -1104,7 +1142,12 @@ cmd_wait() {
 
 cmd_status() {
   mf_require "${1:-}"; shift || true
-  local l; for l in $(labels); do [ "$(cand_get "$l" '.state')" = "running" ] && settle_candidate "$l" >/dev/null; done
+  local l lg
+  for l in $(labels); do
+    [ "$(cand_get "$l" '.state')" = "running" ] || continue
+    [ "$(settle_candidate "$l")" = running ] || continue
+    lg="$(lingering_report "$l")"; [ -z "$lg" ] || lingering_warn "$l" "$lg"
+  done
   if [ "${1:-}" = "--json" ]; then status_json; else
     echo "arena: $SLUG ($(mf_get '.status'))  task: $(mf_get '.task')"; status_table
     [ -z "$(mf_get '.winner.env_dir // empty')" ] || echo "final code: $(final_review_state)"
@@ -1208,11 +1251,13 @@ cmd_graft() { # last phase: the best parts of the losers, in the real environmen
   local winner env grafts; winner="$(mf_get '.winner.label // empty')"; env="$(mf_get '.winner.env_dir // empty')"; grafts="$ARENA_DIR/grafts.md"
   { [ -n "$winner" ] && [ -n "$env" ] && [ -d "$env" ]; } || die "no promoted environment (ai-arena promote $SLUG <winner> --env)"
   [ -f "$grafts" ] || die "no $grafts (the judge writes it in --plan-by candidates arenas; 'ai-arena pm' can ask for it)"
-  if [ -z "$message" ] && grafts_empty "$grafts"; then log "the judge listed nothing to graft; next: ai-arena review --arena $SLUG"; return 0; fi
+  if [ -z "$message" ] && grafts_empty "$grafts"; then log "the judge listed nothing to graft: the promoted commit is the final code, already reviewed in the arena (arena/$SLUG/candidates/$winner/review-*.md)"; return 0; fi
   local harness model session="" name container user l pfile cmd status
   harness="$(cand_get "$winner" '.harness')"; model="$(cand_get "$winner" '.model // empty')"; name="$(ddev_name "$env")"
   user="$(harness_user "$harness")"; container="$(container_for "$harness" "$name")"
   container_running "$container" || die "container $container is not running (cd $env && ddev start)"
+  env_preflight_restart "$name" "$harness" "$env" "final environment" \
+    || die "the AI containers of $env cannot reach its site with 'ssh web', even after a restart: the grafter could verify nothing. Fix it (ddev-ai-ssh add-on, .ddev/.agent-ssh-keys), then run graft again"
   mkdir -p "$env/arena-grafts"; cp "$grafts" "$env/arena-grafts/grafts.md"; cp "$ARENA_DIR/brief.md" "$env/arena-brief.md"
   for l in $(labels); do
     [ "$l" = "$winner" ] || [ ! -f "$ARENA_DIR/candidates/$l/diff.patch" ] || cp "$ARENA_DIR/candidates/$l/diff.patch" "$env/arena-grafts/$l.patch"
@@ -1278,6 +1323,11 @@ cmd_promote() {
   elif [ "$env" = "1" ]; then
     local d; d="$("$SCRIPT_DIR/worktree-add" --project "$PROJECT" --db "$AI_ARENA_DB" -y "$target" | tail -n1)"
     mf_update --arg d "$d" '.winner.env_dir = $d'; log "environment ready: $d"
+  fi
+  if [ "$env" = "1" ]; then
+    local wd; wd="$(mf_get '.winner.env_dir')"
+    env_preflight_restart "$(ddev_name "$wd")" "$(cand_get "$l" '.harness')" "$wd" "promoted environment" \
+      || die "the AI containers of $wd cannot reach its site with 'ssh web', even after a restart: graft and review would verify nothing. Fix it (ddev-ai-ssh add-on, .ddev/.agent-ssh-keys), then run promote --env again"
   fi
 }
 
@@ -1393,7 +1443,11 @@ cmd_review() {
     [ -f "$patch" ] || die "patch file not found: $patch"; cp "$patch" "$dir/diff.patch"; tree_c="$CONTAINER_REPO"
     [ -n "$intent" ] || intent="Patch $(basename "$patch")"
   fi
-  [ -s "$dir/diff.patch" ] || die "empty diff: nothing to review"
+  if [ ! -s "$dir/diff.patch" ]; then
+    rm -rf "$dir"
+    [ -z "$arena" ] || die "empty diff: the final environment has nothing on top of the promoted commit (nothing grafted); the winner was reviewed in the arena (arena/$arena/candidates/$winner/review-*.md)"
+    die "empty diff: nothing to review"
+  fi
   if [ -n "$env" ]; then changed_files "$env/$REPO_REL" > "$dir/tree-before.txt"; fi
   # Reviewers of an environment work inside it, with its running site and database, when its
   # AI containers are up; otherwise (and for a branch or a patch) from the coordinator.
@@ -1417,7 +1471,7 @@ cmd_review() {
   if [ -n "$arena" ]; then
     local brief_c="$CONTAINER_ARENA/brief.md" note
     [ "$live" = 0 ] || brief_c="$CONTAINER_ROOT/arena-brief.md"
-    note="Final code of arena $arena: the winning implementation plus what was ported from the others and the fixes the reviews asked for. The binding contract is $brief_c: check conformance with it besides correctness."
+    note="Final changes of arena $arena. The winning implementation is already committed on this branch (HEAD) and was reviewed during the arena; this diff is only what came after it: what was ported from the other implementations and the fixes the reviews asked for. Review that delta, reading the committed code around it for context. The binding contract is $brief_c: check conformance with it besides correctness."
     if [ -n "$prev" ] && [ -f "$prev/verdict.md" ]; then
       cp "$prev/verdict.md" "$rdir/previous-verdict.md"; cp "$prev/diff.patch" "$rdir/previous-diff.patch" 2>/dev/null || true
       note+=" This code was reviewed before and then fixed. The previous verdict is $rcdir/previous-verdict.md and the diff it read is $rcdir/previous-diff.patch. First check that every item under Act on is really fixed. Then review in depth what changed since (compare that diff with this one), and the rest only for what the fixes could have broken."

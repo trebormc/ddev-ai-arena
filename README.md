@@ -167,6 +167,7 @@ Four rules keep it fast without losing what the comparison brings:
   finding, and lists the confirmed ones on the winner in `grafts.md` as fixes.
 - **The same double review on the final code.** `review --arena <slug>` runs it inside the
   `worktree/` environment, against the brief, with a lead synthesis and an agreement map.
+  Its diff is what the graft added on top of the promote commit (the winner, reviewed above).
   After a fix it checks the previous Act-on list and reviews what changed since, not the
   whole diff again; `status` says whether the final code changed since its last review.
   Reviewers never change code, config or modules; probe content carries the prefix
@@ -312,7 +313,9 @@ who plans (`AI_ARENA_PLAN_BY`, `candidates` by default), the phase deadline
 `1`), the harnesses that implement in a fresh session reading their own plan instead of
 resuming the planning one (`AI_ARENA_RUN_FRESH`, `opencode`), how many times per phase a
 candidate that exits cleanly without a report is continued in its session
-(`AI_ARENA_AUTO_CONTINUE`, `1`; `0` fails it at once) and the review panel
+(`AI_ARENA_AUTO_CONTINUE`, `1`; `0` fails it at once), how old a final report may be while
+its run is still alive before `status` and `wait` flag it (`AI_ARENA_LINGER_HINT`, `600` s;
+a hint only, nothing is stopped) and the review panel
 (`AI_ARENA_REVIEWERS`). Candidate
 models are applied through each environment's `.ddev/.env.agents` (the cascade
 `ddev-agents-sync` already honours) plus the harness's `--model` flag.

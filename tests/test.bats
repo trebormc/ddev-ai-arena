@@ -751,8 +751,10 @@ settle_fixture() {
 @test "promote --env can run again after the environment failed, and still refuses a foreign branch" {
   set -eu -o pipefail
   git_arena
-  printf '#!/usr/bin/env bash\ncase "$1" in start) [ -f "%s/ddev-ok" ] || exit 1 ;; esac\nexit 0\n' "$TESTDIR" > "$TESTDIR/bin/ddev"
+  printf '#!/usr/bin/env bash\ncase "$1" in start) [ -f "%s/ddev-ok" ] || exit 1 ;; restart) echo restart >> "%s/restarts" ;; esac\nexit 0\n' "$TESTDIR" "$TESTDIR" > "$TESTDIR/bin/ddev"
+  printf '#!/usr/bin/env bash\ncase "$1" in ps) echo ddev-base-feature-x-claude-code ;; exec) [ -f "%s/ssh-ok" ] || exit 255 ;; esac\nexit 0\n' "$TESTDIR" > "$TESTDIR/bin/docker"
   echo 'AI_ARENA_DB=none' > "$COORD_DIR/ai-arena.env"
+  export AI_ARENA_PREFLIGHT_SLEEP=0
   local m="$COORD_DIR/arena/x/manifest.json"
   echo changed > "$WT/file.txt"
   write_report file.txt
@@ -761,9 +763,17 @@ settle_fixture() {
   run jq -r '.winner.label + ":" + (.winner.env_dir // "none")' "$m"
   assert_output "a:none"
   touch "$TESTDIR/ddev-ok"
+  # The new environment's AI cannot reach its site: one restart, then promote stops.
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" promote x a --env
+  assert_failure
+  assert_output --partial "even after a restart"
+  run cat "$TESTDIR/restarts"
+  assert_output "restart"
+  touch "$TESTDIR/ssh-ok"
   run "$SCRIPTS/ai-arena" --project "$COORD_DIR" promote x a --env
   assert_success
   assert_output --partial "already promoted"
+  assert_output --partial "environment already there"
   run jq -r '.winner.env_dir' "$m"
   assert_output "$COORD_DIR/worktree/base-feature-x"
   assert [ -d "$COORD_DIR/worktree/base-feature-x/app" ]
@@ -948,6 +958,8 @@ phased_docker() {
 case "$1" in
   ps) printf '%s\n' ddev-base-arena-claude-code ddev-base-tmp-x-a-claude-code ddev-base-feature-x-claude-code ;;
   exec)
+    # The preflight: `ssh web true` fails while STUB_SSH_FAIL is set.
+    case "$*" in *" web true") [ -z "${STUB_SSH_FAIL:-}" ] || exit 255; exit 0 ;; esac
     printf '%s\n' "$*" >> "$STUB_LOG"
     if [ "$2" = "-d" ]; then
       # A detached reviewer inside an environment finishes at once when STUB_ENVROOT maps its root.
@@ -1090,6 +1102,20 @@ EOF
 
   echo "port the cache tag from b" > "$COORD_DIR/arena/x/grafts.md"
   export STUB_ENV="$env"
+  # An AI that cannot reach the site gets one restart of the environment, then graft stops
+  # before the grafter runs.
+  printf '#!/usr/bin/env bash\n[ "$1" != restart ] || echo restart >> "%s/restarts"\nexit 0\n' "$TESTDIR" > "$TESTDIR/bin/ddev"
+  export STUB_SSH_FAIL=1 AI_ARENA_PREFLIGHT_SLEEP=0
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" graft x
+  assert_failure
+  assert_output --partial "even after a restart"
+  run cat "$TESTDIR/restarts"
+  assert_output "restart"
+  run cat "$STUB_LOG"
+  assert_output ""
+  assert [ ! -e "$env/arena-grafts" ]
+  unset STUB_SSH_FAIL
+
   run "$SCRIPTS/ai-arena" --project "$COORD_DIR" graft x
   assert_success
   assert_file_contents() { run cat "$1"; assert_output "$2"; }
@@ -1326,6 +1352,7 @@ EOF
   local rd; rd="$(ls -d "$env"/arena-review/review-2* | tail -n1)"
   run cat "$rd/intent.txt"
   assert_output --partial "/var/www/html/arena-brief.md"
+  assert_output --partial "already committed on this branch"
   assert_output --partial "/var/www/html/arena-review/$(basename "$rd")/previous-verdict.md"
   run cat "$rd/previous-verdict.md"
   assert_output "## Act on"
@@ -1337,6 +1364,50 @@ EOF
   assert_output --partial "/var/www/html/arena/reviews/$(basename "$rd")/r1.md"
   run test -s "$cd/verdict.md"
   assert_success
+}
+
+@test "review --arena with nothing on top of the promote commit says so and leaves no review directory" {
+  set -eu -o pipefail
+  git_arena
+  phased_docker
+  local m="$COORD_DIR/arena/x/manifest.json" env="$COORD_DIR/worktree/base-feature-x"
+  mkdir -p "$env/.ddev"
+  printf 'name: base-feature-x\ntype: drupal\n' > "$env/.ddev/config.yaml"
+  echo contract > "$COORD_DIR/arena/x/brief.md"
+  git -C "$REPO" worktree add -q -b feature/x "$env/app"
+  jq --arg d "$env" '.winner = {label:"a", branch:"feature/x", env_dir:$d}' "$m" > "$m.tmp" && mv "$m.tmp" "$m"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" review --arena x
+  assert_failure
+  assert_output --partial "nothing on top of the promoted commit"
+  run find "$COORD_DIR/arena/reviews" -mindepth 1
+  assert_output ""
+}
+
+@test "status and wait flag a run still alive long after its final report, once per run" {
+  set -eu -o pipefail
+  git_arena
+  phased_docker
+  local m="$COORD_DIR/arena/x/manifest.json" env; env="$(dirname "$WT")"
+  jq '.status = "running" | .candidates[0].state = "running" | .candidates[0].started = "2026-11-04T13:00:00Z"' "$m" > "$m.tmp" && mv "$m.tmp" "$m"
+  write_report file.txt
+  # A fresh report is no sign of a hung run.
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" status x
+  assert_success
+  refute_output --partial "its run has not ended"
+  touch -d '-20 minutes' "$env/arena-report.md"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" status x
+  assert_output --partial "candidate a wrote its final report (STATUS: DONE) 20 min ago but its run has not ended"
+  assert_output --partial "ai-arena stop x a"
+  run jq -r '.candidates[0].state' "$m"
+  assert_output "running"
+  # wait returns once for it; the next wait does not return for the same run again.
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" wait x --interval 1 --timeout 30
+  assert_success
+  assert_output --partial "its run has not ended"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" wait x --interval 1 --timeout 2
+  assert_failure
+  assert_output --partial "timeout after"
+  refute_output --partial "its run has not ended"
 }
 
 @test "promote refuses files the report does not declare and --allow-undeclared overrides it" {

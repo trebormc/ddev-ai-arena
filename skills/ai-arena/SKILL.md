@@ -71,10 +71,11 @@ until nothing is left to act on. Arenas made with
    (baseline snapshot, newest `backups/` dump, or an export of main) and runs composer
    and drush. Minutes per candidate; run it in the background and keep the user
    informed. A failed spawn for one label is not fatal: report it, continue. Spawn ends
-   with a preflight: `ssh web true` must work in every AI container of the candidate, or it
-   is `spawn-failed` with the reason (usually a missing agent SSH key). Fix it (`ddev
-   restart` in its environment), then `ai-arena spawn <slug> <label>` re-checks without
-   rebuilding. `resume` keeps the last report as `arena-report.prev.md` and tells the
+   with a preflight: `ssh web true` must work in every AI container of the candidate. The
+   first start of an environment can race the agent SSH key, so a failed preflight restarts
+   the environment once and checks again; if it still fails the candidate is `spawn-failed`
+   with the reason (usually a missing agent SSH key). Fix it, then `ai-arena spawn <slug>
+   <label>` re-checks without rebuilding. `resume` keeps the last report as `arena-report.prev.md` and tells the
    candidate so; `clean --keep <label>` keeps that candidate's environment and branch.
 4. **Plan.** `ai-arena draft <slug>`, then the wait loop (step 7) until no planner is
    `running`. Each candidate investigates its own copy and writes a plan; it changes
@@ -132,7 +133,10 @@ until nothing is left to act on. Arenas made with
      candidate gave up, leave it and continue.
    - Still `running` long after its report says `STATUS: DONE`, or stuck on a dead
      provider → `ai-arena stop <slug> <label>` kills the harness and settles the state
-     from the report; gate and judge it like any other finished candidate.
+     from the report; gate and judge it like any other finished candidate. `status` and
+     `wait` flag a run whose final report is older than `AI_ARENA_LINGER_HINT` (600 s)
+     and `wait` returns once for it: usually a command left in the background (OpenCode
+     waits for every background job before it exits). Ask the user, then stop it.
    - `PARTIAL` → treat like DONE for gating; the judge weighs it.
    Repeat until no candidate is `running`.
 8. **Gate and collect.** `ai-arena gate <slug>` then `ai-arena collect <slug>`. Gates
@@ -153,14 +157,18 @@ until nothing is left to act on. Arenas made with
 10. **Promote and graft.** `ai-arena promote <slug> <winner> --env` creates
    `feature/<slug>` and its environment under `worktree/`. It refuses files the report
    does not declare: remove them through a resume, or pass `--allow-undeclared` only when
-   they belong. Then `ai-arena graft <slug>` in the background: the winner's harness ports
-   the list into that environment, then it is gated. Pass the confirmed review
+   they belong. Both `promote --env` and `graft` run the spawn preflight on that environment
+   (one restart if `ssh web` fails) and stop if it still fails. Then `ai-arena graft <slug>`
+   in the background: the winner's harness ports the list into that environment, then it is
+   gated. Its FILES list only what the graft changed: the winner's work is the promote commit. Pass the confirmed review
    findings on the winner with `ai-arena graft <slug> --message "..."` if the list did not
    cover them. Nothing there is committed: the user reviews and commits it.
-11. **Final review (always).** `ai-arena review --arena <slug>`, in the background: inside
-   the environment under `worktree/`, with its site, a fresh session of the harness that
-   wrote the final code and the other candidates' harnesses review it in parallel against
-   the brief, and a lead synthesises them with an agreement map. If that environment's AI
+11. **Final review (always, after a graft).** `ai-arena review --arena <slug>`, in the
+   background: inside the environment under `worktree/`, with its site, a fresh session of
+   the harness that wrote the final code and the other candidates' harnesses review it in
+   parallel against the brief, and a lead synthesises them with an agreement map. The diff
+   is the graft delta on top of the promote commit (the winner, already reviewed in the
+   arena); with nothing grafted it is empty and the command says so. If that environment's AI
    containers are down it warns and reviews without the site: start it first. Send the
    Act-on items with `ai-arena graft <slug> --message "..."`, then run `review --arena`
    again: it checks those items and reviews what changed since, not the whole diff again.
