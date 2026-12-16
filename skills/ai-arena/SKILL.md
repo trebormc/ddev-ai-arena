@@ -214,7 +214,12 @@ runs independent reviewers on different harnesses and models in the coordinator'
 containers and a lead synthesis; it prints the verdict and leaves everything under
 `arena/reviews/<id>/`. Use it when the user asks for a review, a second opinion, or
 "tear this apart" on a branch or an environment's working tree. Report the Act-on list
-first, then Consider, and name which reviews agreed.
+first, then Consider, and name which reviews agreed. Two inputs are mechanical, at no
+token cost: `inventory.md` (added lines that reach a sink, and the route table of the
+touched modules with outliers flagged: a state-changing route without the CSRF token its
+siblings carry, a route open to everyone) goes to every reviewer, candidate reviews
+included; `citations.md` (cited `file:line` that do not exist) goes to the lead. Both are
+candidate lists, never a verdict.
 
 ## Ordinary environments (no arena)
 

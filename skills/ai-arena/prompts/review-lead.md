@@ -5,6 +5,8 @@ Inputs:
 - The intent: {{INTENT}}
 - The code for context: {{TREE}}
 - The reviews: {{REVIEWS}}
+- The mechanical inventory every reviewer got: {{INVENTORY}}
+- The citation check: {{CITATIONS}}. A finding that rests on a `file:line` listed there as missing is UNVERIFIABLE until you find the code it means; do not put it in Act on on that citation.
 
 Do this:
 1. Read the intent, the diff, and every review end to end.

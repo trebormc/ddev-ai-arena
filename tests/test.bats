@@ -1739,3 +1739,115 @@ make_skill() { # repo name
   run "$SCRIPTS/ai-arena" status --all --root "$TESTDIR/nothing-here"
   assert_failure
 }
+
+# ---------------------------------------------------------------------------
+# Mechanical review inputs: the inventory every reviewer gets, the citation check for the lead
+# ---------------------------------------------------------------------------
+
+# A module with sibling routes and a diff that adds sinks next to their safe forms.
+review_fixture() {
+  local m="$TESTDIR/tree/web/modules/custom/demo"
+  mkdir -p "$m/src"
+  printf 'name: Demo\ntype: module\n' > "$m/demo.info.yml"
+  printf '<?php\n// one\n// two\n' > "$m/demo.module"
+  printf '<?php\n' > "$m/src/DemoController.php"
+  cat > "$m/demo.routing.yml" <<'Y'
+demo.item_delete:
+  path: '/demo/{item}/delete'
+  defaults:
+    _controller: '\Drupal\demo\DemoController::delete'
+  requirements:
+    _permission: 'edit demo'
+    _csrf_token: 'TRUE'
+demo.item_approve:
+  path: '/demo/{item}/approve'
+  defaults:
+    _controller: '\Drupal\demo\DemoController::approve'
+  requirements:
+    _permission: 'edit demo'
+demo.list:
+  path: '/demo/list'
+  defaults:
+    _controller: '\Drupal\demo\DemoController::list'
+  requirements:
+    _access: 'TRUE'
+demo.settings:
+  path: '/admin/config/demo'
+  defaults:
+    _form: '\Drupal\demo\Form\SettingsForm'
+  requirements:
+    _permission: 'administer demo'
+Y
+  cat > "$TESTDIR/diff.patch" <<'D'
+diff --git a/web/modules/custom/demo/src/DemoController.php b/web/modules/custom/demo/src/DemoController.php
+--- a/web/modules/custom/demo/src/DemoController.php
++++ b/web/modules/custom/demo/src/DemoController.php
+@@ -1,1 +1,7 @@
+ <?php
++    $rows = $db->query("SELECT * FROM {demo} WHERE name = '$q'")->fetchAll();
++    $safe = $db->query('SELECT * FROM {demo} WHERE name = :n', [':n' => $q]);
++    $ids = $storage->getQuery()->accessCheck(FALSE)->execute();
++    $build['a'] = ['#markup' => $this->t('Hello')];
++    $build['b'] = ['#markup' => $q];
++    return new RedirectResponse($request->query->get('destination'));
+diff --git a/web/modules/custom/demo/templates/demo.html.twig b/web/modules/custom/demo/templates/demo.html.twig
+--- /dev/null
++++ b/web/modules/custom/demo/templates/demo.html.twig
+@@ -0,0 +1,2 @@
++<p>{{ item.title }}</p>
++<div>{{ item.body|raw }}</div>
+D
+}
+
+@test "review inventory: added sinks with their lines, safe forms skipped, sibling route outliers flagged" {
+  set -eu -o pipefail
+  cli_env
+  eval "$(cli_functions src_cat src_info_name diff_files diff_sinks route_table security_inventory)"
+  review_fixture
+  SRC_KIND=env SRC_ROOT="$TESTDIR/tree"
+  run security_inventory "$TESTDIR/diff.patch"
+  assert_success
+  assert_output --partial 'DemoController.php:2` SQL built by interpolation'
+  assert_output --partial 'DemoController.php:4` accessCheck(FALSE)'
+  assert_output --partial 'DemoController.php:6` #markup built from a variable'
+  assert_output --partial 'DemoController.php:7` redirect response'
+  assert_output --partial 'demo.html.twig:2` raw output'
+  refute_output --partial 'DemoController.php:3`'
+  refute_output --partial 'DemoController.php:5`'
+  refute_output --partial 'demo.html.twig:1`'
+  assert_line --regexp '^\| demo\.item_approve .*no CSRF token \(sibling routes have one\) \|$'
+  assert_line --regexp '^\| demo\.item_delete .*\| yes \|  \|$'
+  assert_line --regexp '^\| demo\.list .*open to everyone'
+  assert_line --regexp '^\| demo\.settings .*administer demo \| - \|  \|$'
+}
+
+@test "review citations: container paths and module-relative paths resolve, invented files and lines do not" {
+  set -eu -o pipefail
+  cli_env
+  eval "$(cli_functions src_cat diff_files check_citations)"
+  review_fixture
+  cat > "$TESTDIR/r1.md" <<'M'
+1. high web/modules/custom/demo/demo.module:3 real
+2. medium /var/www/html/web/modules/custom/demo/demo.routing.yml:9 container path
+3. low src/DemoController.php:1 relative to the module
+4. high web/modules/custom/demo/src/Form/SettingsForm.php:20 invented file
+M
+  printf '1. low web/modules/custom/demo/demo.module:40 past the end\n' > "$TESTDIR/r2.md"
+  SRC_KIND=env SRC_ROOT="$TESTDIR/tree"
+  run check_citations "$TESTDIR/diff.patch" "/var/www/html" "$TESTDIR/r1.md" "$TESTDIR/r2.md"
+  assert_success
+  assert_output --partial '3 of 5 cited file:line resolve'
+  assert_line --partial 'r1: `web/modules/custom/demo/src/Form/SettingsForm.php:20`: no such file'
+  assert_line --partial 'r2: `web/modules/custom/demo/demo.module:40`: line beyond the end (the file has 3 lines)'
+  refute_output --partial 'demo.routing.yml:9`:'
+  refute_output --partial 'DemoController.php:1`:'
+}
+
+@test "review prompts carry the inventory and the citation check" {
+  set -eu -o pipefail
+  grep -q '{{INVENTORY}}' "$DIR/skills/ai-arena/prompts/review.md"
+  grep -q '{{INVENTORY}}' "$DIR/skills/ai-arena/prompts/review-lead.md"
+  grep -q '{{CITATIONS}}' "$DIR/skills/ai-arena/prompts/review-lead.md"
+  run grep -c 'review_prompt .*inventory.md' "$SCRIPTS/ai-arena"
+  assert_output 2
+}

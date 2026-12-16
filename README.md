@@ -265,8 +265,12 @@ ai-arena review --branch feature/add-a-handling-fee --reviewers claude,opencode
 ai-arena review --env worktree/atlas-feature-x --intent "cache the listing per role"
 ```
 
-Reviews land in `arena/reviews/<id>/` (`diff.patch`, one `rN.md` per reviewer,
-`verdict.md`). Reviewers are blind to each other; the lead does not know which model
+Reviews land in `arena/reviews/<id>/` (`diff.patch`, `inventory.md`, one `rN.md` per
+reviewer, `citations.md`, `verdict.md`). Every reviewer gets the same mechanical
+inventory: the added lines that reach a sink (`|raw`, SQL built by interpolation,
+`accessCheck(FALSE)`, shell calls, redirects…) and the route table of the touched
+modules, with the outliers among sibling routes flagged. The lead also gets the list of
+cited `file:line` that do not exist in the reviewed tree. Reviewers are blind to each other; the lead does not know which model
 wrote which review. Default panel: `AI_ARENA_REVIEWERS` in the config.
 
 ### Ordinary environments

@@ -541,8 +541,153 @@ xreviewers_for() { # label -> one "harness:model" line per other harness among t
   jq -r --arg h "$(cand_get "$1" '.harness')" '[.candidates[] | select(.harness != $h) | .harness + ":" + (.model // "")] | unique | .[]' "$MANIFEST"
 }
 
-review_prompt() { # diff intent tree out runtime -> the reviewer prompt
-  sed -e "s|{{DIFF}}|$1|g" -e "s|{{INTENT}}|$2|g" -e "s|{{TREE}}|$3|g" -e "s|{{OUT}}|$4|g" -e "s|{{RUNTIME}}|$5|g" "$PROMPTS_DIR/review.md"
+review_prompt() { # diff intent tree out runtime inventory -> the reviewer prompt
+  sed -e "s|{{DIFF}}|$1|g" -e "s|{{INTENT}}|$2|g" -e "s|{{TREE}}|$3|g" -e "s|{{OUT}}|$4|g" -e "s|{{RUNTIME}}|$5|g" -e "s|{{INVENTORY}}|$6|g" "$PROMPTS_DIR/review.md"
+}
+
+# ---------------------------------------------------------------------------
+# Mechanical review inputs: every reviewer gets the same candidate list (sinks touched by
+# the diff, the routes of the modules it touches), and the lead learns which cited
+# file:line do not exist. Deterministic, no tokens; a candidate list, never a verdict.
+# The code is read from SRC_KIND: env (a working tree at SRC_ROOT), branch (SRC_BRANCH in
+# REPO_DIR, falling back to its working tree for files git does not track, like core).
+# ---------------------------------------------------------------------------
+src_cat() { # repo-relative path -> content; fails when the file is not there
+  case "$SRC_KIND" in
+    branch) git -C "$REPO_DIR" show "$SRC_BRANCH:$1" 2>/dev/null || cat "$REPO_DIR/$1" 2>/dev/null ;;
+    *) cat "$SRC_ROOT/$1" 2>/dev/null ;;
+  esac
+}
+
+src_info_name() { # dir -> machine name of the extension whose *.info.yml is in it (empty if none)
+  local f
+  case "$SRC_KIND" in
+    branch) f="$(git -C "$REPO_DIR" ls-tree --name-only "$SRC_BRANCH" "$1/" 2>/dev/null | grep -m1 '\.info\.yml$' || true)" ;;
+    *) f="$(compgen -G "$SRC_ROOT/$1/*.info.yml" | head -n1 || true)" ;;
+  esac
+  [ -z "$f" ] || basename "$f" .info.yml
+}
+
+diff_files() { awk '/^\+\+\+ b\// { print substr($2, 3) }' "$1" | sort -u; }
+
+diff_sinks() { # diff.patch -> "path:line<TAB>kind<TAB>code" for each added line that reaches a sink
+  awk '
+    /^\+\+\+ / { f = $2; sub(/^b\//, "", f); next }
+    /^@@ / { match($0, /\+[0-9]+/); n = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
+    /^\+/ {
+      l = substr($0, 2); k = ""
+      if (l ~ /\|[ ]*raw([^a-zA-Z_]|$)/) k = "raw output (|raw)"
+      else if (l ~ /Markup::create\(/) k = "Markup::create"
+      else if (l ~ /#markup.*=>.*\$/ && l !~ /#markup.*=>[ ]*(\$this->)?t\(/) k = "#markup built from a variable"
+      else if (l ~ /->query\(/ && (l ~ /"[^"]*\$[a-zA-Z_{]/ || l ~ /\.[ ]*\$|\$[a-zA-Z_>-]+[ ]*\./)) k = "SQL built by interpolation or concatenation"
+      else if (l ~ /accessCheck\([ ]*(FALSE|false)[ ]*\)/) k = "accessCheck(FALSE)"
+      else if (l ~ /unserialize\(/) k = "unserialize"
+      else if (l ~ /(^|[^a-zA-Z_>:$])(exec|shell_exec|system|passthru|proc_open|popen|eval)[ ]*\(/) k = "shell or eval"
+      else if (l ~ /\$_(GET|POST|REQUEST|COOKIE)/) k = "superglobal"
+      else if (l ~ /new (Trusted)?RedirectResponse\(/) k = "redirect response"
+      else if (l ~ /(innerHTML|outerHTML|insertAdjacentHTML)/) k = "HTML sink in JavaScript"
+      if (k != "") { c = l; gsub(/^[ \t]+/, "", c); printf "%s:%d\t%s\t%s\n", f, n, k, substr(c, 1, 120) }
+      n++; next
+    }
+    /^ / { n++ }
+  ' "$1"
+}
+
+route_table() { # display name; stdin = a *.routing.yml -> markdown rows, outliers flagged
+  awk -v F="$1" '
+    function flush() {
+      if (r == "") return
+      R[++nr] = r; P[nr] = path; M[nr] = meth; A[nr] = acc; C[nr] = csrf; FO[nr] = form
+      if (csrf != "") anycsrf = 1
+      r = ""
+    }
+    /^[^ #][^:]*:[ ]*$/ { flush(); r = $0; sub(/:.*/, "", r); path = meth = acc = csrf = form = ""; sec = ""; next }
+    /^  [a-z_]+:/ {
+      k = $1; sub(/:$/, "", k); sec = k; v = $0; sub(/^  [a-z_]+:[ ]*/, "", v); gsub(/["\047]/, "", v)
+      if (k == "path") path = v
+      if (k == "methods") meth = v
+      next
+    }
+    /^    [^ :]+:/ {
+      k = $1; sub(/:$/, "", k); v = $0; sub(/^    [^:]+:[ ]*/, "", v); gsub(/["\047]/, "", v)
+      if (sec == "requirements") {
+        if (k == "_csrf_token" || k == "_csrf_request_header_token") csrf = "yes"
+        else if (k ~ /^_/ && k !~ /^_(format|content_type_format|method|module_dependencies)$/) acc = acc (acc == "" ? "" : ", ") k ": " v
+      }
+      if (sec == "defaults" && k ~ /^_(form|entity_form|entity_list|entity_view|title)$/ && k != "_title") form = k
+      next
+    }
+    END {
+      flush()
+      for (i = 1; i <= nr; i++) {
+        note = ""
+        if (A[i] == "") note = "no access requirement"
+        else if (A[i] ~ /_access: TRUE/) note = "open to everyone (_access: TRUE)"
+        if (FO[i] == "" && C[i] == "" && (R[i] P[i]) ~ /(delete|remove|toggle|approve|reject|publish|enable|disable|cancel|reset|run|clear|recalc|ajax|vote|flag|follow|subscribe|block|unblock)/)
+          note = note (note == "" ? "" : "; ") "changes state by its name, no CSRF token" (anycsrf ? " (sibling routes have one)" : "")
+        printf "| %s | %s | %s | %s | %s | %s |\n", R[i], P[i], (M[i] == "" ? "any" : M[i]), (A[i] == "" ? "-" : A[i]), (C[i] == "" ? "-" : C[i]), note
+      }
+    }
+  '
+}
+
+security_inventory() { # diff.patch -> markdown (SRC_KIND/SRC_ROOT/SRC_BRANCH set)
+  local f d name rf sinks seen=" "
+  echo "# Mechanical inventory (a candidate list for the review, not a verdict)"
+  echo
+  echo "## Added lines that reach a sink"
+  sinks="$(diff_sinks "$1")"
+  if [ -z "$sinks" ]; then echo "None found by the patterns (raw output, SQL interpolation, accessCheck(FALSE), unserialize, shell/eval, superglobals, redirects, JS HTML sinks)."
+  else printf '%s\n' "$sinks" | awk -F'\t' '{ printf "- `%s` %s: `%s`\n", $1, $2, $3 }'; fi
+  echo
+  echo "## Routes of the extensions the diff touches"
+  echo "Outliers among siblings are the point: a state-changing route without the token its siblings carry, a route open to everyone."
+  for f in $(diff_files "$1"); do
+    d="$(dirname "$f")"
+    while [ "$d" != "." ] && [ "$d" != "/" ]; do
+      name="$(src_info_name "$d")"
+      if [ -n "$name" ]; then
+        rf="$d/$name.routing.yml"
+        case "$seen" in *" $rf "*) ;; *)
+          seen+="$rf "
+          if src_cat "$rf" > /dev/null; then
+            echo; echo "### $rf"; echo "| Route | Path | Methods | Access | CSRF | Check |"; echo "|---|---|---|---|---|---|"
+            src_cat "$rf" | route_table "$rf"
+          fi ;;
+        esac
+        break
+      fi
+      d="$(dirname "$d")"
+    done
+  done
+}
+
+check_citations() { # diff.patch tree-prefixes(space-separated) review.md... -> markdown: cited file:line that do not exist
+  local diff="$1" prefixes="$2" f c p ln rel pre n bad=0 total=0 out="" changed
+  shift 2
+  changed="$(diff_files "$diff")"
+  for f in "$@"; do
+    while IFS= read -r c; do
+      [ -n "$c" ] || continue
+      total=$((total + 1)); p="${c%:*}"; ln="${c##*:}"; rel="$p"
+      for pre in $prefixes; do rel="${rel#"$pre"/}"; done
+      rel="${rel#./}"; rel="${rel#a/}"; rel="${rel#b/}"
+      # A path relative to its module (src/Form/X.php) means the changed file that ends with it.
+      if ! src_cat "$rel" > /dev/null; then
+        p="$(printf '%s\n' "$changed" | grep -m1 -- "/$rel\$" || true)"; [ -z "$p" ] || rel="$p"
+      fi
+      if src_cat "$rel" > /dev/null; then
+        n="$(src_cat "$rel" | awk 'END { print NR }')"
+        [ "$ln" -le "$n" ] || { bad=$((bad + 1)); out+="- $(basename "$f" .md): \`$c\`: line beyond the end (the file has $n lines)"$'\n'; }
+      else
+        bad=$((bad + 1)); out+="- $(basename "$f" .md): \`$c\`: no such file in the reviewed tree"$'\n'
+      fi
+    done < <(grep -oE '[A-Za-z0-9_./-]+\.(php|module|install|inc|theme|profile|engine|twig|yml|yaml|js|ts|css|scss|json|po):[0-9]+' "$f" | sort -u)
+  done
+  echo "# Citations checked mechanically"
+  echo
+  echo "$((total - bad)) of $total cited file:line resolve in the reviewed tree."
+  [ "$bad" = 0 ] || { echo "These do not: the finding that rests on one is UNVERIFIABLE until you find the code it means."; echo; printf '%s' "$out"; }
 }
 
 candidate_reviews_launch() { # label
@@ -554,6 +699,7 @@ candidate_reviews_launch() { # label
   dir="$env_dir/arena-review"; cdir="$CONTAINER_ROOT/arena-review"
   rm -rf "$dir"; mkdir -p "$dir"; cp "$ARENA_DIR/candidates/$label/diff.patch" "$dir/diff.patch"
   changed_files "$env_dir/$REPO_REL" > "$dir/tree-before.txt"
+  SRC_KIND=env SRC_ROOT="$env_dir/$REPO_REL" security_inventory "$dir/diff.patch" > "$dir/inventory.md"
   printf 'One implementation of an arena task. The binding contract is %s/arena-brief.md: check conformance with it (scope, rubric, required tests) besides correctness. The author report is %s/arena-report.md; its claims are unverified.\n' \
     "$CONTAINER_ROOT" "$CONTAINER_ROOT" > "$dir/intent.txt"
   specs="self $(cand_get "$label" '.harness'):$(cand_get "$label" '.model // empty')"
@@ -564,7 +710,7 @@ candidate_reviews_launch() { # label
   while read -r rl spec; do
     harness="${spec%%:*}"; model="${spec#*:}"; container="$(container_for "$harness" "$env_name")"
     container_running "$container" || { warn "cannot review $label with $harness: $container is not running"; continue; }
-    prompt="$(review_prompt "$cdir/diff.patch" "$cdir/intent.txt" "$CONTAINER_ROOT/$REPO_REL" "$cdir/$rl.md" "$REVIEW_LIVE")"
+    prompt="$(review_prompt "$cdir/diff.patch" "$cdir/intent.txt" "$CONTAINER_ROOT/$REPO_REL" "$cdir/$rl.md" "$REVIEW_LIVE" "$cdir/inventory.md")"
     review_launch "$container" "$harness" "$model" "$rl" "$dir" "$cdir" "$prompt"
     mf_update --arg l "$label" --arg r "$rl" --arg h "$harness" --arg m "$model" \
       '(.candidates[] | select(.label==$l)).reviewers += [{label:$r, harness:$h, model:(if $m=="" then null else $m end)}]'
@@ -1564,6 +1710,11 @@ cmd_review() {
     die "empty diff: nothing to review"
   fi
   if [ -n "$env" ]; then changed_files "$env/$REPO_REL" > "$dir/tree-before.txt"; fi
+  # Where the reviewed code is, for the mechanical inventory and the citation check.
+  if [ -n "$branch" ]; then SRC_KIND=branch; SRC_BRANCH="$branch"
+  elif [ -n "$env" ]; then SRC_KIND=env; SRC_ROOT="$env/$REPO_REL"
+  else SRC_KIND=env; SRC_ROOT="$REPO_DIR"; fi
+  security_inventory "$dir/diff.patch" > "$dir/inventory.md"
   # Reviewers of an environment work inside it, with its running site and database, when its
   # AI containers are up; otherwise (and for a branch or a patch) from the coordinator.
   local specs=() spec i=0 label labels=() prompt live=0 envn="" rdir="$dir" rcdir tree_r="$tree_c" runtime="$REVIEW_OFFLINE" where
@@ -1577,7 +1728,7 @@ cmd_review() {
     done
     if [ "$live" = 1 ]; then
       rdir="$env/arena-review/$id"; rcdir="$CONTAINER_ROOT/arena-review/$id"; tree_r="$CONTAINER_ROOT/$REPO_REL"; runtime="$REVIEW_LIVE"
-      mkdir -p "$rdir"; cp "$dir/diff.patch" "$rdir/diff.patch"
+      mkdir -p "$rdir"; cp "$dir/diff.patch" "$rdir/diff.patch"; cp "$dir/inventory.md" "$rdir/inventory.md"
       log "reviewers run inside $envn, with its site and database"
     else
       warn "the AI containers of $env are not all running: reviewing from the coordinator, without the site (cd $env && ddev start for a live review)"
@@ -1601,7 +1752,7 @@ cmd_review() {
     local harness="${spec%%:*}" model=""; [ "$spec" != "$harness" ] && model="${spec#*:}"; harness_user "$harness" >/dev/null
     i=$((i + 1)); label="r$i"; labels+=("$label")
     where="$COORD"; [ "$live" = 0 ] || where="$envn"
-    prompt="$(review_prompt "$rcdir/diff.patch" "$rcdir/intent.txt" "$tree_r" "$rcdir/$label.md" "$runtime")"
+    prompt="$(review_prompt "$rcdir/diff.patch" "$rcdir/intent.txt" "$tree_r" "$rcdir/$label.md" "$runtime" "$rcdir/inventory.md")"
     review_launch "$(container_for "$harness" "$where")" "$harness" "$model" "$label" "$rdir" "$rcdir" "$prompt"
     jq -n --arg l "$label" --arg h "$harness" --arg m "$model" '{label:$l, harness:$h, model:(if $m=="" then null else $m end)}' >> "$dir/reviewers.jsonl"
   done
@@ -1627,12 +1778,14 @@ cmd_review() {
     fi
     log "reviewer $l: $(grep -c -E '^\s*-\s|^[0-9]+\.' "$dir/$l.md" || true) lines of findings"
   done
+  # Cited file:line that do not exist, for the lead (paths as the reviewers' containers saw them).
+  check_citations "$dir/diff.patch" "$tree_r $tree_c $CONTAINER_ROOT/$REPO_REL $CONTAINER_ROOT" "${labels[@]/#/$dir/}" > "$dir/citations.md" 2>/dev/null || true
   # Lead synthesis in the PM harness (blind to which model wrote which review), in the
   # coordinator, which sees the review folder at $cdir.
   local harness model user container pfile out logf cmd cdir="$CONTAINER_ROOT/${dir#"$PROJECT"/}"
   harness="$AI_ARENA_PM_HARNESS"; model="$AI_ARENA_PM_MODEL"; user="$(harness_user "$harness")"; container="$(container_for "$harness" "$COORD")"
   container_running "$container" || die "container $container is not running (ai-arena up)"
-  { sed -e "s|{{DIFF}}|$cdir/diff.patch|g" -e "s|{{INTENT}}|$cdir/intent.txt|g" -e "s|{{TREE}}|$tree_c|g" -e "s|{{VERDICT}}|$cdir/verdict.md|g" -e "s|{{REVIEWS}}|$(printf '%s ' "${labels[@]/#/$cdir/}" | sed 's/ $//; s|\([^ ]*\)|\1.md|g')|g" "$PROMPTS_DIR/review-lead.md"; } > "$dir/lead-prompt.txt"
+  { sed -e "s|{{DIFF}}|$cdir/diff.patch|g" -e "s|{{INTENT}}|$cdir/intent.txt|g" -e "s|{{TREE}}|$tree_c|g" -e "s|{{VERDICT}}|$cdir/verdict.md|g" -e "s|{{INVENTORY}}|$cdir/inventory.md|g" -e "s|{{CITATIONS}}|$cdir/citations.md|g" -e "s|{{REVIEWS}}|$(printf '%s ' "${labels[@]/#/$cdir/}" | sed 's/ $//; s|\([^ ]*\)|\1.md|g')|g" "$PROMPTS_DIR/review-lead.md"; } > "$dir/lead-prompt.txt"
   pfile="$cdir/lead-prompt.txt"; out="$dir/lead-run.json"; logf="$dir/lead-run.log"
   cmd="$(harness_cmd "$harness" "$model" "" "$pfile")"
   log "lead synthesis ($harness${model:+ $model}) ..."

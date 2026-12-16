@@ -4,6 +4,7 @@ Inputs:
 - The diff: {{DIFF}}
 - The intent (what the change is for): {{INTENT}}
 - The code you may read for context (callers, callees, types, tests): {{TREE}}
+- A mechanical inventory of the diff (added lines that reach a sink, the routes of the touched extensions with outliers flagged): {{INVENTORY}}. It is a candidate list, not a verdict: check each hit, and look beyond it.
 
 Do this:
 1. Read the intent, then the whole diff, then the surrounding code you need to judge it. Trace call chains; do not review from the diff alone.
