@@ -268,7 +268,7 @@ ai-arena review --env worktree/atlas-feature-x --intent "cache the listing per r
 Reviews land in `arena/reviews/<id>/` (`diff.patch`, `inventory.md`, one `rN.md` per
 reviewer, `citations.md`, `verdict.md`). Every reviewer gets the same mechanical
 inventory: the added lines that reach a sink (`|raw`, SQL built by interpolation,
-`accessCheck(FALSE)`, shell calls, redirects…) and the route table of the touched
+`accessCheck(FALSE)`, shell calls, `TrustedRedirectResponse`…) and the route table of the touched
 modules, with the outliers among sibling routes flagged. The lead also gets the list of
 cited `file:line` that do not exist in the reviewed tree. When the verdict's Act on or
 Consider holds security items, a fresh session of the lead's harness tries to refute each

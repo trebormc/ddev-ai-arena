@@ -1789,7 +1789,7 @@ diff --git a/web/modules/custom/demo/src/DemoController.php b/web/modules/custom
 +    $ids = $storage->getQuery()->accessCheck(FALSE)->execute();
 +    $build['a'] = ['#markup' => $this->t('Hello')];
 +    $build['b'] = ['#markup' => $q];
-+    return new RedirectResponse($request->query->get('destination'));
++    return new TrustedRedirectResponse($request->query->get('destination'));
 diff --git a/web/modules/custom/demo/templates/demo.html.twig b/web/modules/custom/demo/templates/demo.html.twig
 --- /dev/null
 +++ b/web/modules/custom/demo/templates/demo.html.twig
@@ -1810,7 +1810,7 @@ D
   assert_output --partial 'DemoController.php:2` SQL built by interpolation'
   assert_output --partial 'DemoController.php:4` accessCheck(FALSE)'
   assert_output --partial 'DemoController.php:6` #markup built from a variable'
-  assert_output --partial 'DemoController.php:7` redirect response'
+  assert_output --partial 'DemoController.php:7` redirect that core does not check'
   assert_output --partial 'demo.html.twig:2` raw output'
   refute_output --partial 'DemoController.php:3`'
   refute_output --partial 'DemoController.php:5`'

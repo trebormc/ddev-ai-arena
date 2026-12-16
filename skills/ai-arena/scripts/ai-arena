@@ -594,7 +594,7 @@ diff_sinks() { # diff.patch -> "path:line<TAB>kind<TAB>code" for each added line
       else if (l ~ /unserialize\(/) k = "unserialize"
       else if (l ~ /(^|[^a-zA-Z_>:$])(exec|shell_exec|system|passthru|proc_open|popen|eval)[ ]*\(/) k = "shell or eval"
       else if (l ~ /\$_(GET|POST|REQUEST|COOKIE)/) k = "superglobal"
-      else if (l ~ /new (Trusted)?RedirectResponse\(/) k = "redirect response"
+      else if (l ~ /new TrustedRedirectResponse\(/ || l ~ /headers->set\([ ]*.Location/) k = "redirect that core does not check"
       else if (l ~ /(innerHTML|outerHTML|insertAdjacentHTML)/) k = "HTML sink in JavaScript"
       if (k != "") { c = l; gsub(/^[ \t]+/, "", c); printf "%s:%d\t%s\t%s\n", f, n, k, substr(c, 1, 120) }
       n++; next
@@ -647,7 +647,7 @@ security_inventory() { # diff.patch -> markdown (SRC_KIND/SRC_ROOT/SRC_BRANCH se
   echo
   echo "## Added lines that reach a sink"
   sinks="$(diff_sinks "$1")"
-  if [ -z "$sinks" ]; then echo "None found by the patterns (raw output, SQL interpolation, accessCheck(FALSE), unserialize, shell/eval, superglobals, redirects, JS HTML sinks)."
+  if [ -z "$sinks" ]; then echo "None found by the patterns (raw output, SQL interpolation, accessCheck(FALSE), unserialize, shell/eval, superglobals, trusted redirects, JS HTML sinks)."
   else printf '%s\n' "$sinks" | awk -F'\t' '{ printf "- `%s` %s: `%s`\n", $1, $2, $3 }'; fi
   echo
   echo "## Routes of the extensions the diff touches"
