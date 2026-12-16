@@ -6,6 +6,7 @@ Judge ONLY from the collected copies under {{ARENA}}/candidates/L/ for each labe
 - report.md           the candidate's own report (STATUS first line)
 - gates.json          mechanical gates: site, config (unexported config changes the brief did not allow), phpstan, phpcs, phpunit, report (FILES and the tree match both ways: every listed path exists, every changed path is listed; a DONE report carries SELF-REVIEW) (pass|fail|skip)
 - gates/*.log         gate logs
+- watch.log           raw database writes the candidate ran by hand during its run (empty = none). Cleaning up its own test data is fine; a verification or count that only passes because of such a write does not count, and a report that hides it is a reporting fault
 - files-changed.txt
 The brief they all worked from: {{ARENA}}/brief.md. The main repository (unchanged base) is {{REPO}}.
 {{APPROACHES}}

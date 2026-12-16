@@ -137,6 +137,13 @@ until nothing is left to act on. Arenas made with
      `wait` flag a run whose final report is older than `AI_ARENA_LINGER_HINT` (600 s)
      and `wait` returns once for it: usually a command left in the background (OpenCode
      waits for every background job before it exits). Ask the user, then stop it.
+   - A **watch** warning ("wrote to the database by hand"): `status` and `wait` check what
+     each harness actually ran (its output events, live and from `rounds/`) and `wait`
+     returns once per new breach. Nothing is stopped and the candidate cannot be corrected
+     mid-run; tell the user in your three lines, and expect the judge to weigh it:
+     `collect` writes it to `candidates/<label>/watch.log`, with harness names masked.
+     Cleaning up a candidate's own test rows is fine; a count that passes only because of
+     such a write is not.
    - `PARTIAL` → treat like DONE for gating; the judge weighs it.
    Repeat until no candidate is `running`.
 8. **Gate and collect.** `ai-arena gate <slug>` then `ai-arena collect <slug>`. Gates

@@ -203,7 +203,7 @@ ai-arena promote add-a-handling-fee b --env
 | `wait <slug> [--all] [--timeout S] [--interval S]` | Blocks until a state change, with no timeout unless `--timeout S` or `AI_ARENA_WAIT_TIMEOUT` (poll every `--interval` seconds, default 15); prints JSON. Enforces the phase deadline and starts the reviews of each finished implementation inside its own environment |
 | `stop <slug> <label...>` | Kills a running candidate's harness (TERM, then KILL) and settles its state from the report it wrote; use it for a dead provider or a run that never exits |
 | `status <slug> [--json]` | Candidate states, gates, branches |
-| `status --all [--root <dir>] [--cleaned]` | Every arena of every project under one directory, read from the files only: phase, idle time, candidate states, the next verb, runs still alive after their final report |
+| `status --all [--root <dir>] [--cleaned]` | Every arena of every project under one directory, read from the files only: phase, idle time, candidate states, the next verb, runs still alive after their final report, watch breaches |
 | `resume <slug> <label> "<msg>"` | Continues a candidate's session (answers, new instructions) |
 | `pm <slug> "<msg>"` | Talks to the PM session; prints its parsed verdict |
 | `gate <slug> [label...]` | Site bootstrap, config (unexported config changes fail unless the brief says `Config changes: allowed`), PHPStan, PHPCS, PHPUnit on changed custom modules, inside each candidate |
@@ -302,6 +302,10 @@ coordinator's Playwright, a candidate's site is reachable at `http://ddev-<env_n
   directories are for answering questions only.
 - No pushes, and the only commit the tool ever makes is `promote` recording the winner's working tree on its `tmp/` branch (candidates never commit); `feature/<slug>` is a local branch you review, squash or amend, and push yourself.
 - Candidates are told: no Beads, no git writes, only the brief's paths.
+- What a candidate's harness actually runs is watched from its output events (Claude Code
+  runs with `--output-format stream-json`, so they are readable while they work):
+  `status` and `wait` flag raw database writes run by hand, and `collect` gives them to the
+  judge as `watch.log`, with harness names masked. Nothing is stopped automatically.
 
 ## Configuration
 

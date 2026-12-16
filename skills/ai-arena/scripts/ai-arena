@@ -232,7 +232,10 @@ harness_cmd() { # harness model session prompt_file_in_container
   local harness="$1" model="$2" session="$3" pfile="$4" cmd
   case "$harness" in
     claude)
-      cmd="claude -p --output-format json --permission-mode bypassPermissions"
+      # stream-json (needs --verbose with -p) writes every event as it happens, so the run's
+      # tool calls can be watched on disk while it works; the last line is the same result
+      # object `--output-format json` prints.
+      cmd="claude -p --output-format stream-json --verbose --permission-mode bypassPermissions"
       [ -n "$model" ] && cmd="$cmd --model $(printf '%q' "$model")"
       [ -n "$session" ] && cmd="$cmd --resume $(printf '%q' "$session")" ;;
     opencode)
@@ -270,7 +273,11 @@ run_usage() { # harness file
   [ -s "$2" ] || { echo null; return 0; }
   case "$1" in
     claude)
-      jq -c 'if type=="array" then (map(select(.total_cost_usd? != null)) | last // {}) else . end
+      # One JSON object, an array of events, or stream-json (one event per line): take the
+      # last event that carries the cost, which is the final result.
+      local all; all="$(jq -c -s . "$2" 2>/dev/null)" || all="$( { jq -R 'fromjson? // empty' "$2" 2>/dev/null || true; } | jq -c -s .)"
+      printf '%s' "$all" | jq -c '[.[] | if type=="array" then .[] else . end]
+        | (map(select(type=="object" and .total_cost_usd? != null)) | last // {})
         | ((.modelUsage // {}) | to_entries | map(.value)) as $m
         | def total(k): if ($m | length) > 0 then ($m | map(.[k] // 0) | add) else null end;
           {steps:(.num_turns // null),
@@ -278,7 +285,7 @@ run_usage() { # harness file
            output:(total("outputTokens") // .usage.output_tokens // null),
            cache_read:(total("cacheReadInputTokens") // .usage.cache_read_input_tokens // null),
            cache_write:(total("cacheCreationInputTokens") // .usage.cache_creation_input_tokens // null),
-           cost_usd:(.total_cost_usd // null)}' "$2" 2>/dev/null || echo null ;;
+           cost_usd:(.total_cost_usd // null)}' 2>/dev/null || echo null ;;
     opencode)
       { jq -R 'fromjson? // empty' "$2" 2>/dev/null || true; } | jq -c -s '
         map(select(.type == "step_finish") | .part) as $s
@@ -631,6 +638,42 @@ candidate_reviews_finish() { # wait for the candidate reviews, then put them bes
   done
 }
 
+# Watch: rules checked on what a candidate's harness actually ran (its output events, live
+# while it runs and from rounds/ afterwards), so a breach is seen during the run and the
+# judge gets it mechanically instead of trusting the report. One rule so far, from arenas
+# where a candidate made a verification pass by editing tables: raw database writes.
+# Reads by SQL are normal and not flagged; writes through entity or service APIs cannot be
+# told apart from legitimate work and are left to the reviewers.
+WATCH_JQ='
+  def cmds:
+    if .type == "assistant" then (.message.content[]? | select(.type == "tool_use") | .input // {})
+    elif .type == "tool_use" then (.part.state.input // {})
+    else empty end
+    | (.command // empty),
+      (if ((.file_path // .path // .filePath // "") | startswith("/tmp/")) then (.content // empty) else empty end);
+  def sql_exec: test("sqlq|sql:query|sql-query|sqlc|sql:cli|sql-cli|\\bmysql\\b|\\bsqlite3\\b|->query\\("; "i");
+  def sql_re: "\\b(insert\\s+into|update\\s+[`\\w{}.]+\\s+set|delete\\s+from|truncate\\s+|drop\\s+table|replace\\s+into)";
+  def api_re: "(database\\(\\)|\\$db|\\$connection|\\$database)\\s*->\\s*(insert|update|delete|merge|upsert|truncate)\\s*\\(";
+  cmds | strings | gsub("\\s+"; " ")
+  | select(test(api_re; "i") or ([splits(";|&&|\\|\\|")] | any(sql_exec and test(sql_re; "i"))))
+  | ([match(api_re; "i").offset] + [match(sql_re; "i").offset] | min) as $o
+  | "db-write: " + (if $o > 40 then "…" else "" end) + .[([$o - 40, 0] | max):($o + 160)]
+  # The judge reads this: keep it blind to the harness.
+  | gsub("opencode|claude"; "<harness>"; "i")'
+
+watch_findings() { # label -> one line per breach, from every round of the label plus the live run
+  local env_dir f files=()
+  env_dir="$(cand_get "$1" '.env_dir // empty')"
+  shopt -s nullglob; for f in "$ARENA_DIR/rounds/$1"-*.json; do files+=("$f"); done; shopt -u nullglob
+  [ -n "$env_dir" ] && [ "$(cand_get "$1" '.state')" = running ] && [ -s "$env_dir/arena-run.json" ] && files+=("$env_dir/arena-run.json")
+  [ "${#files[@]}" -gt 0 ] || return 0
+  { cat "${files[@]}" | jq -R 'fromjson? // empty' 2>/dev/null || true; } | { jq -r "$WATCH_JQ" 2>/dev/null || true; } | awk '!seen[$0]++'
+}
+
+watch_warn() { # label findings
+  warn "candidate $1 wrote to the database by hand $(printf '%s\n' "$2" | wc -l) time(s) (watch.log after collect). Cleaning up its own test data is fine; a verification that only passes because of such a write does not count. First:"$'\n'"$(printf '%s\n' "$2" | head -n 3)"
+}
+
 # OpenCode 2 moves a command that runs past 120 s into the background, and `opencode run` does
 # not exit until every background job ends: one hung probe keeps a run alive long after its
 # final report. Flag it for the user; stopping it is their call (ai-arena stop).
@@ -807,6 +850,8 @@ collect_candidate() { # label
   tree_diff "$wt_repo" > "$cdir/diff.patch"
   changed_files "$wt_repo" > "$cdir/files-changed.txt"
   if [ -f "$env_dir/arena-report.md" ]; then cp "$env_dir/arena-report.md" "$cdir/report.md"; else printf 'STATUS: FAILED\n(no report written)\n' > "$cdir/report.md"; fi
+  # What the watch rules saw the harness run (empty = nothing); the judge reads it.
+  watch_findings "$label" > "$cdir/watch.log"
   # No harness or model information lands here (not even the harness log): the judge stays blind.
   log "collected $label: $(wc -l < "$cdir/files-changed.txt") file(s) changed"
 }
@@ -1120,7 +1165,7 @@ stop_candidate() { # label -> kill its harness, then settle its state from the r
 
 cmd_wait() {
   mf_require "${1:-}"; shift || true
-  local all=0 timeout="$AI_ARENA_WAIT_TIMEOUT" interval=15 start l st changed lg
+  local all=0 timeout="$AI_ARENA_WAIT_TIMEOUT" interval=15 start l st changed lg wf wn
   while [ $# -gt 0 ]; do case "$1" in --all) all=1; shift ;; --timeout) timeout="$2"; shift 2 ;; --interval) interval="$2"; shift 2 ;; *) die "unknown option $1" ;; esac; done
   start="$(date +%s)"
   while :; do
@@ -1132,6 +1177,11 @@ cmd_wait() {
       lg="$(lingering_report "$l")"
       if [ -n "$lg" ] && [ "$(cand_get "$l" '.lingering // false')" != true ]; then
         lingering_warn "$l" "$lg"; cand_set_json "$l" lingering true; changed=1
+      fi
+      # A new watch breach returns too, once per breach.
+      wf="$(watch_findings "$l")"; wn=0; [ -z "$wf" ] || wn="$(printf '%s\n' "$wf" | wc -l)"
+      if [ "$wn" -gt "$(cand_get "$l" '.watch_seen // 0')" ]; then
+        watch_warn "$l" "$wf"; cand_set_json "$l" watch_seen "$wn"; changed=1
       fi
     done
     enforce_deadline; [ -z "$DEADLINE_STOPPED" ] || changed=1
@@ -1145,11 +1195,12 @@ cmd_wait() {
 
 cmd_status() {
   mf_require "${1:-}"; shift || true
-  local l lg
+  local l lg wf
   for l in $(labels); do
-    [ "$(cand_get "$l" '.state')" = "running" ] || continue
-    [ "$(settle_candidate "$l")" = running ] || continue
-    lg="$(lingering_report "$l")"; [ -z "$lg" ] || lingering_warn "$l" "$lg"
+    if [ "$(cand_get "$l" '.state')" = "running" ] && [ "$(settle_candidate "$l")" = running ]; then
+      lg="$(lingering_report "$l")"; [ -z "$lg" ] || lingering_warn "$l" "$lg"
+    fi
+    wf="$(watch_findings "$l")"; [ -z "$wf" ] || watch_warn "$l" "$wf"
   done
   if [ "${1:-}" = "--json" ]; then status_json; else
     echo "arena: $SLUG ($(mf_get '.status'))  task: $(mf_get '.task')"; status_table
@@ -1185,7 +1236,7 @@ cmd_status_all() {
     [ -n "$root" ] || { if [ -f "$PWD/.ddev/config.yaml" ]; then root="$(dirname "$PWD")"; else root="$PWD"; fi; }
   fi
   [ -d "$root" ] || die "no directory $root"
-  local m now n=0 st proj cands last f age lg l lingering
+  local m now n=0 st proj cands last f age lg l lingering wn
   now="$(date +%s)"
   printf '%-22s %-32s %-10s %-6s %-30s %s\n' PROJECT ARENA PHASE IDLE CANDIDATES NOTE
   shopt -s nullglob
@@ -1205,6 +1256,10 @@ cmd_status_all() {
     lingering=""
     for l in $(jq -r '(.candidates + [.final // empty])[] | select(.state == "running") | .label' "$m"); do
       lg="$(lingering_report "$l")"; [ -z "$lg" ] || lingering+="${lingering:+, }$l report ${lg#* } min old, still running"
+    done
+    ARENA_DIR="$(dirname "$m")"
+    for l in $(jq -r '.candidates[].label' "$m"); do
+      wn="$(watch_findings "$l" | wc -l)"; [ "$wn" = 0 ] || lingering+="${lingering:+, }$l: $wn hand DB write(s)"
     done
     [ -n "$lingering" ] || lingering="$(overview_next "$m" "$st")"
     printf '%-22s %-32s %-10s %-6s %-30s %s\n' "${proj:0:22}" "${SLUG:0:32}" "$st" "$age" "$cands" "$lingering"

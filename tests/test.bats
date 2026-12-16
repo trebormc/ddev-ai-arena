@@ -426,7 +426,7 @@ cli_env() {
   assert_output --partial "opencode run --standalone --format json --auto -m litellm/MODEL_CHEAP -s ses_123"
 
   run harness_cmd claude "" "" /p.txt
-  assert_output 'claude -p --output-format json --permission-mode bypassPermissions "$(cat /p.txt)"'
+  assert_output 'claude -p --output-format stream-json --verbose --permission-mode bypassPermissions "$(cat /p.txt)"'
 
   run harness_cmd claude opus abc /p.txt
   assert_output --partial "--model opus --resume abc"
@@ -522,6 +522,24 @@ EOF
   run run_usage claude "$TESTDIR/run.json"
   assert_success
   assert_output '{"steps":47,"input":100,"output":100,"cache_read":200,"cache_write":20,"cost_usd":4.12}'
+}
+
+@test "cli: Claude stream-json output gives the same usage, session and result as json" {
+  set -eu -o pipefail
+  cli_env
+  eval "$(cli_functions run_usage session_from_output result_text)"
+  cat > "$TESTDIR/run.json" <<'EOF'
+{"type":"system","subtype":"init","session_id":"s1"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"echo hi"}}]},"session_id":"s1"}
+{"type":"user","message":{"content":[{"type":"tool_result","content":"hi"}]},"session_id":"s1"}
+{"type":"result","subtype":"success","session_id":"s1","num_turns":2,"total_cost_usd":0.5,"result":"REPORT WRITTEN: DONE","usage":{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":5,"cache_creation_input_tokens":6}}
+EOF
+  run run_usage claude "$TESTDIR/run.json"
+  assert_output '{"steps":2,"input":3,"output":4,"cache_read":5,"cache_write":6,"cost_usd":0.5}'
+  run session_from_output claude "$TESTDIR/run.json"
+  assert_output "s1"
+  run result_text claude "$TESTDIR/run.json"
+  assert_output "REPORT WRITTEN: DONE"
 }
 
 @test "cli: run_usage reads OpenCode events, counts reasoning as output and keeps cost 0" {
@@ -1408,6 +1426,51 @@ EOF
   assert_failure
   assert_output --partial "timeout after"
   refute_output --partial "its run has not ended"
+}
+
+@test "watch: status, wait and collect flag raw database writes from the live run and the rounds, blind to the harness" {
+  set -eu -o pipefail
+  git_arena
+  phased_docker
+  local m="$COORD_DIR/arena/x/manifest.json" env; env="$(dirname "$WT")"
+  jq '.status = "running" | .candidates[0].state = "running" | .candidates[0].started = "2026-11-04T13:00:00Z"' "$m" > "$m.tmp" && mv "$m.tmp" "$m"
+  # Live run, Claude stream-json: one SQL write; a read and a grep of a dump are not writes.
+  {
+    jq -cn '{type:"assistant", message:{content:[{type:"tool_use", name:"Bash", input:{command:"ssh web '\''drush sqlq \"SELECT COUNT(*) FROM users\"'\''"}}]}}'
+    jq -cn '{type:"assistant", message:{content:[{type:"tool_use", name:"Bash", input:{command:"grep -c \"INSERT INTO\" /tmp/dump.sql"}}]}}'
+    jq -cn '{type:"assistant", message:{content:[{type:"tool_use", name:"Bash", input:{command:"cd app && ssh web '\''drush sqlq \"UPDATE users_field_data SET status = 1\"'\''"}}]}}'
+  } > "$env/arena-run.json"
+  # An earlier round, OpenCode events: a database API write through a harness path, a script
+  # written under /tmp; module code using the database service is not a hand write.
+  mkdir -p "$COORD_DIR/arena/x/rounds"
+  {
+    jq -cn '{type:"tool_use", part:{tool:"shell", state:{input:{command:"/tmp/opencode/php x.php <<PHP\n$db->delete(\"locales_source\")->execute();\nPHP"}}}}'
+    jq -cn '{type:"tool_use", part:{tool:"write", state:{input:{path:"/tmp/fix.php", content:"<?php \\Drupal::database()->insert(\"t\")->fields([\"a\" => 1])->execute();"}}}}'
+    jq -cn '{type:"tool_use", part:{tool:"write", state:{input:{path:"/var/www/html/app/web/modules/custom/m/src/S.php", content:"$this->database->insert(\"t\")"}}}}'
+  } > "$COORD_DIR/arena/x/rounds/a-1.json"
+
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" status x
+  assert_success
+  assert_output --partial "candidate a wrote to the database by hand 3 time(s)"
+  assert_output --partial 'UPDATE users_field_data SET status = 1'
+  refute_output --partial "SELECT COUNT"
+  refute_output --partial "dump.sql"
+
+  # wait returns once for the breaches, then only for new ones.
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" wait x --interval 1 --timeout 30
+  assert_success
+  assert_output --partial "wrote to the database by hand 3 time(s)"
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" wait x --interval 1 --timeout 2
+  assert_failure
+  refute_output --partial "wrote to the database by hand"
+
+  run "$SCRIPTS/ai-arena" --project "$COORD_DIR" collect x
+  assert_success
+  run wc -l < "$COORD_DIR/arena/x/candidates/a/watch.log"
+  assert_output "3"
+  run cat "$COORD_DIR/arena/x/candidates/a/watch.log"
+  assert_output --partial "/tmp/<harness>/php"
+  refute_output --partial "opencode"
 }
 
 @test "promote refuses files the report does not declare and --allow-undeclared overrides it" {
